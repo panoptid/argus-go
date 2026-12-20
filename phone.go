@@ -80,7 +80,7 @@ func (DefaultPhoneNormalizer) NormalizePhone(raw, defaultCountryISO string) (str
 		candidate = digits
 	} else if rest, ok := strings.CutPrefix(digits, "00"); ok {
 		candidate = "+" + rest
-	} else if iso, known := parseCountryISO(defaultCountryISO); known {
+	} else if iso, known := parseCountryISO(defaultCountryISO); known && len(callingCodes[iso]) > 0 {
 		candidate = nationalNumber(digits, iso)
 	} else {
 		candidate = "+" + digits
@@ -99,19 +99,29 @@ func nationalNumber(digits, iso string) string {
 	codes := callingCodes[iso]
 	for _, code := range codes {
 		length := nationalLengths[code]
-		if national, ok := strings.CutPrefix(digits, code); ok && (length == 0 || len(national) == length) {
+		if national, ok := strings.CutPrefix(digits, code); ok && (length == 0 || isValidNational(code, national, length)) {
 			return "+" + digits
 		}
 	}
 	// A national number without trunk prefix, for a country whose numbers all
-	// have the same length. In the NANP it cannot start with 1.
+	// have the same length.
 	for _, code := range codes {
 		length := nationalLengths[code]
-		if length > 0 && len(digits) == length && digits[0] != '0' && (code != "1" || digits[0] != '1') {
+		if length > 0 && isValidNational(code, digits, length) {
 			return "+" + code + digits
 		}
 	}
 	return ""
+}
+
+func isValidNational(code, national string, length int) bool {
+	if len(national) != length || national[0] == '0' {
+		return false
+	}
+	if code == "1" {
+		return national[0] >= '2' && national[3] >= '2'
+	}
+	return true
 }
 
 // nationalLengths holds the number of digits after the calling code for the
