@@ -3,6 +3,7 @@ package argus
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -171,38 +172,80 @@ func TestBreakerAbandonedProbeFreesTheSlot(t *testing.T) {
 	f.expect(t, "", true)
 }
 
-func TestBreakerOpensImmediatelyOnMisconfiguration(t *testing.T) {
+func TestBreakerOpensOnRepeatedMisconfiguration(t *testing.T) {
 	for _, status := range []int{401, 403, 404} {
+		reason := Reason(fmt.Sprintf("http_%d", status))
 		f := newFixture(t, reply(status, ``), nil)
-		f.evaluate()
+		f.expect(t, reason, true)
+		f.expect(t, reason, true)
 		f.expect(t, ReasonBreakerOpen, false)
-		if f.logs.count(slog.LevelError, "MISCONFIGURATION") != 1 {
-			t.Errorf("%d must be logged as an error: %s", status, f.logs)
+		if n := f.logs.count(slog.LevelError, "MISCONFIGURATION"); n != 2 {
+			t.Errorf("every %d must be logged as an error, got %d: %s", status, n, f.logs)
+		}
+		if n := f.logs.count(slog.LevelError, "open_for"); n != 1 {
+			t.Errorf("%d records say the breaker opened", n)
 		}
 		f.clock.Advance(DefaultBreakerOpenDuration)
 		f.server.respond(allow)
 		f.expect(t, "", true)
 		f.expect(t, "", true)
 	}
+
+	t.Run("a stray rejection never opens it", func(t *testing.T) {
+		f := newFixture(t, allow, nil)
+		for range 3 {
+			f.server.respond(reply(403, ``))
+			f.expect(t, "http_403", true)
+			f.server.respond(allow)
+			f.expect(t, "", true)
+		}
+		// Failures further apart than the window are unrelated as well.
+		f.server.respond(reply(403, ``))
+		f.expect(t, "http_403", true)
+		f.clock.Advance(breakerFailureWindow)
+		f.expect(t, "http_403", true)
+		if n := f.logs.count(slog.LevelError, "MISCONFIGURATION"); n != 5 {
+			t.Errorf("%d error records, want 5", n)
+		}
+	})
+	t.Run("threshold", func(t *testing.T) {
+		f := newFixture(t, reply(401, ``), func(c *Config) { c.BreakerMisconfigurationThreshold = 1 })
+		f.expect(t, "http_401", true)
+		f.expect(t, ReasonBreakerOpen, false)
+	})
+	t.Run("a probe that is rejected opens it again at once", func(t *testing.T) {
+		f := newFixture(t, fail, nil)
+		for range 5 {
+			f.evaluate()
+		}
+		f.clock.Advance(DefaultBreakerOpenDuration)
+		f.server.respond(reply(401, ``))
+		f.expect(t, "http_401", true)
+		f.expect(t, ReasonBreakerOpen, false)
+	})
 }
 
 func TestBreakerHonoursRetryAfter(t *testing.T) {
 	now := newFakeClock().Now()
 	for name, tc := range map[string]struct {
-		header string
-		want   time.Duration
+		header      string
+		want, limit time.Duration
 	}{
-		"delta seconds":    {"30", 30 * time.Second},
-		"HTTP date":        {now.Add(90 * time.Second).Format(http.TimeFormat), 90 * time.Second},
-		"absent":           {"", time.Second},
-		"zero":             {"0", time.Second},
-		"negative":         {"-5", time.Second},
-		"garbage":          {"soon", time.Second},
-		"date in the past": {now.Add(-time.Hour).Format(http.TimeFormat), time.Second},
-		"absurdly long":    {"86400", maxRetryAfter},
+		"delta seconds":    {"20", 20 * time.Second, 0},
+		"HTTP date":        {now.Add(25 * time.Second).Format(http.TimeFormat), 25 * time.Second, 0},
+		"absent":           {"", time.Second, 0},
+		"zero":             {"0", time.Second, 0},
+		"negative":         {"-5", time.Second, 0},
+		"garbage":          {"soon", time.Second, 0},
+		"date in the past": {now.Add(-time.Hour).Format(http.TimeFormat), time.Second, 0},
+		"above the cap":    {"90", DefaultBreakerMaxRetryAfter, 0},
+		"HTTP date late":   {now.Add(time.Hour).Format(http.TimeFormat), DefaultBreakerMaxRetryAfter, 0},
+		"absurdly long":    {"86400", DefaultBreakerMaxRetryAfter, 0},
+		"configured cap":   {"90", 90 * time.Second, 2 * time.Minute},
+		"hard cap":         {"86400", maxRetryAfter, time.Hour},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newFixture(t, reply(429, ``, "Retry-After", tc.header), nil)
+			f := newFixture(t, reply(429, ``, "Retry-After", tc.header), func(c *Config) { c.BreakerMaxRetryAfter = tc.limit })
 			f.expect(t, ReasonRateLimited, true)
 			f.server.respond(allow)
 			f.clock.Advance(tc.want - time.Millisecond)
@@ -235,20 +278,53 @@ func TestBreakerOpenPeriodIsNeverShortened(t *testing.T) {
 	}
 }
 
-func TestBreakerCoversEvaluateAndEvents(t *testing.T) {
+// TestBreakerIsolatesRoutes covers an outage of one route: healthy outcome reports
+// and NetIntel calls must not keep the breaker of evaluations closed, nor the other
+// way round.
+func TestBreakerIsolatesRoutes(t *testing.T) {
 	ctx := context.Background()
-	f := newFixture(t, fail, nil)
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/evaluate":
+			fail(w, r)
+		case "/v1/events":
+			reply(202, acceptedBody)(w, r)
+		default:
+			reply(200, `{"ip":"`+testIP+`"}`)(w, r)
+		}
+	}, nil)
 	for range 5 {
-		if r := f.RecordOTPVerify(ctx, testDecisionID); r.Reason != "http_503" || r.Skipped {
+		f.expect(t, "http_503", true)
+		if r := f.RecordOTPVerify(ctx, testDecisionID); !r.Accepted {
 			t.Fatalf("outcome = %+v", r)
+		}
+		if _, err := f.NetIntel(ctx, testIP); err != nil {
+			t.Fatalf("NetIntel: %v", err)
 		}
 	}
 	f.expect(t, ReasonBreakerOpen, false)
-	if r := f.RecordOTPVerify(ctx, testDecisionID); !r.Skipped || r.Reason != ReasonBreakerOpen || !errors.Is(r.Err, ErrBreakerOpen) {
+	if r := f.RecordOTPVerify(ctx, testDecisionID); !r.Accepted {
+		t.Errorf("outcome reports must keep working: %+v", r)
+	}
+	if _, err := f.NetIntel(ctx, testIP); err != nil {
+		t.Errorf("NetIntel must keep working: %v", err)
+	}
+
+	g := newFixture(t, fail, nil)
+	for range 5 {
+		if r := g.RecordOTPVerify(ctx, testDecisionID); r.Reason != "http_503" || r.Skipped {
+			t.Fatalf("outcome = %+v", r)
+		}
+	}
+	if r := g.RecordOTPVerify(ctx, testDecisionID); !r.Skipped || r.Reason != ReasonBreakerOpen || !errors.Is(r.Err, ErrBreakerOpen) {
 		t.Errorf("outcome = %+v", r)
 	}
-	if _, err := f.NetIntel(ctx, testIP); !errors.Is(err, ErrBreakerOpen) {
+	g.expect(t, "http_503", true)
+	if _, err := g.NetIntel(ctx, testIP); errors.Is(err, ErrBreakerOpen) {
 		t.Errorf("NetIntel: %v", err)
+	}
+	if n := g.logs.count(slog.LevelWarn, `"op":"events"`); n == 0 {
+		t.Errorf("breaker records must name the route: %s", g.logs)
 	}
 }
 
@@ -362,10 +438,28 @@ func TestBreakerRecordsTimeoutsAfterTheContextExpired(t *testing.T) {
 	if d := f.EvaluateOTPSend(ctx, EvaluateInput{IP: testIP}); d.FailOpenReason != ReasonTransportError {
 		t.Fatalf("reason = %s", d.FailOpenReason)
 	}
+	// The call had no time left to wait for the store; the failure is shared in
+	// the background.
+	key := f.breakers[routeEvaluate].key
+	waitFor(t, func() bool {
+		state, _ := store.memoryBreakerStore.Load(context.Background(), key)
+		return state.Failures > 0
+	})
 	if err := store.ctxErr.Load(); err != nil {
 		t.Errorf("the store was called with a dead context: %v", err)
 	}
 	f.expect(t, ReasonBreakerOpen, false)
+}
+
+// waitFor polls condition for up to five seconds.
+func waitFor(t *testing.T, condition func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !condition(); {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // brokenStore fails in every possible way.
@@ -442,4 +536,197 @@ func TestBreakerConcurrentUse(t *testing.T) {
 	failing.Store(false)
 	f.clock.Advance(time.Hour)
 	f.expect(t, "", true)
+}
+
+// hungStore never returns from an operation, whatever its context says, until
+// release is closed.
+type hungStore struct {
+	release chan struct{}
+	once    sync.Once
+	entered atomic.Int64
+}
+
+func newHungStore(t *testing.T) *hungStore {
+	s := &hungStore{release: make(chan struct{})}
+	t.Cleanup(s.unblock)
+	return s
+}
+
+func (s *hungStore) unblock() { s.once.Do(func() { close(s.release) }) }
+
+func (s *hungStore) hang() {
+	s.entered.Add(1)
+	<-s.release
+}
+func (s *hungStore) Load(context.Context, string) (BreakerState, error) {
+	s.hang()
+	return BreakerState{}, nil
+}
+func (s *hungStore) AddFailure(context.Context, string, time.Duration) (int, error) {
+	s.hang()
+	return 0, nil
+}
+func (s *hungStore) ClearFailures(context.Context, string) error { s.hang(); return nil }
+func (s *hungStore) Open(context.Context, string, BreakerState, time.Duration) error {
+	s.hang()
+	return nil
+}
+
+// TestHungBreakerStoreNeverDelaysCalls: a shared store that ignores its context must
+// not make a call outlast its timeout or the caller's deadline, and the breaker
+// must keep working without it.
+func TestHungBreakerStoreNeverDelaysCalls(t *testing.T) {
+	const timeout, slack = 200 * time.Millisecond, 150 * time.Millisecond
+	hang := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+	timed := func(call func()) time.Duration {
+		started := time.Now()
+		call()
+		return time.Since(started)
+	}
+
+	t.Run("healthy endpoint", func(t *testing.T) {
+		store := newHungStore(t)
+		f := newFixture(t, allow, func(c *Config) { c.EvalTimeout = timeout }, WithBreakerStore(store))
+		for i := range 5 {
+			var d Decision
+			if elapsed := timed(func() { d = f.evaluate() }); elapsed > timeout+slack {
+				t.Errorf("call %d took %s", i, elapsed)
+			}
+			if d.FailOpen {
+				t.Errorf("call %d failed open: %v", i, d.Err)
+			}
+		}
+		if n := store.entered.Load(); n > 3 {
+			t.Errorf("a hung store was asked %d times", n)
+		}
+		if n := f.logs.count(slog.LevelWarn, "breaker store failed"); n != 1 {
+			t.Errorf("a hung store must be reported once, got %d: %s", n, f.logs)
+		}
+	})
+	t.Run("endpoint down", func(t *testing.T) {
+		store := newHungStore(t)
+		f := newFixture(t, hang, func(c *Config) {
+			c.EvalTimeout, c.BreakerFailureThreshold = timeout, 2
+		}, WithBreakerStore(store))
+		for range 2 {
+			var d Decision
+			if elapsed := timed(func() { d = f.evaluate() }); elapsed > timeout+slack {
+				t.Errorf("took %s", elapsed)
+			}
+			if d.FailOpenReason != ReasonTransportError {
+				t.Fatalf("reason = %s", d.FailOpenReason)
+			}
+		}
+		// The failures were counted in process memory.
+		f.expect(t, ReasonBreakerOpen, false)
+	})
+	t.Run("caller deadline", func(t *testing.T) {
+		store := newHungStore(t)
+		f := newFixture(t, hang, nil, WithBreakerStore(store))
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		if elapsed := timed(func() { f.EvaluateOTPSend(ctx, EvaluateInput{IP: testIP}) }); elapsed > 60*time.Millisecond+slack {
+			t.Errorf("took %s", elapsed)
+		}
+		if elapsed := timed(func() { f.RecordOTPVerify(ctx, testDecisionID) }); elapsed > slack {
+			t.Errorf("an outcome report after the deadline took %s", elapsed)
+		}
+	})
+	t.Run("one retry per cool-down", func(t *testing.T) {
+		store := newHungStore(t)
+		f := newFixture(t, allow, func(c *Config) { c.EvalTimeout = timeout }, WithBreakerStore(store))
+		f.evaluate()
+		waitFor(t, func() bool { return f.breakers[routeEvaluate].shared.abandoned.Load() == 1 })
+		for range 10 {
+			f.evaluate()
+		}
+		before := store.entered.Load()
+		f.clock.Advance(breakerStoreCooldown)
+		for range 10 {
+			f.evaluate()
+		}
+		if n := store.entered.Load() - before; n != 1 {
+			t.Errorf("after the cool-down the store was asked %d times, want 1", n)
+		}
+	})
+}
+
+func TestAbandonedStoreOperationsAreBounded(t *testing.T) {
+	store := newHungStore(t)
+	clock := newFakeClock()
+	shared := &sharedBreakerStore{store: store, clock: clock, log: &logger{slog: (&logBuffer{}).logger(), redact: newRedactor()}}
+	for i := range maxAbandonedStoreOps + 3 {
+		clock.Advance(breakerStoreCooldown)
+		err := shared.run(context.Background(), time.Millisecond, func(ctx context.Context) error {
+			_, err := store.Load(ctx, "k")
+			return err
+		})
+		if err == nil {
+			t.Fatal("a hung operation succeeded")
+		}
+		waitFor(t, func() bool { return shared.abandoned.Load() == int64(min(i+1, maxAbandonedStoreOps)) })
+	}
+	if n := store.entered.Load(); n != maxAbandonedStoreOps {
+		t.Errorf("%d operations were started, want %d", n, maxAbandonedStoreOps)
+	}
+	store.unblock()
+	waitFor(t, func() bool { return shared.abandoned.Load() == 0 })
+}
+
+// flakyStore fails while down is set.
+type flakyStore struct {
+	*memoryBreakerStore
+	down atomic.Bool
+}
+
+func (s *flakyStore) err() error {
+	if s.down.Load() {
+		return errors.New("connection refused")
+	}
+	return nil
+}
+func (s *flakyStore) Load(ctx context.Context, key string) (BreakerState, error) {
+	if err := s.err(); err != nil {
+		return BreakerState{}, err
+	}
+	return s.memoryBreakerStore.Load(ctx, key)
+}
+func (s *flakyStore) AddFailure(ctx context.Context, key string, ttl time.Duration) (int, error) {
+	if err := s.err(); err != nil {
+		return 0, err
+	}
+	return s.memoryBreakerStore.AddFailure(ctx, key, ttl)
+}
+
+func TestBreakerStoreIsUsedAgainAfterItRecovers(t *testing.T) {
+	clock := newFakeClock()
+	store := &flakyStore{memoryBreakerStore: newMemoryBreakerStore(clock)}
+	server := newStubServer(t, fail)
+	newClient := func() *fixture {
+		logs := &logBuffer{}
+		c, err := New(testConfig(server.URL), WithBreakerStore(store), WithClock(clock), WithLogger(logs.logger()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &fixture{Client: c, server: server, logs: logs, clock: clock}
+	}
+	a, b := newClient(), newClient()
+
+	store.down.Store(true)
+	a.expect(t, "http_503", true)
+	store.down.Store(false)
+	for range 3 {
+		a.expect(t, "http_503", true) // still cooling down: counted by a alone
+	}
+	b.expect(t, "http_503", true)
+	b.expect(t, "http_503", true)
+	clock.Advance(breakerStoreCooldown)
+	a.expect(t, "http_503", true) // a's fifth failure opens its own breaker, the shared count is 3
+	a.expect(t, ReasonBreakerOpen, false)
+	b.expect(t, "http_503", true)
+	b.expect(t, "http_503", true) // the shared count reaches five, b's own is four
+	b.expect(t, ReasonBreakerOpen, false)
+	if n := a.logs.count(slog.LevelInfo, "breaker store works again"); n != 1 {
+		t.Errorf("the recovery must be logged once, got %d: %s", n, a.logs)
+	}
 }

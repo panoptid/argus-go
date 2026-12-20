@@ -328,6 +328,8 @@ func TestEvaluatePhoneAttributes(t *testing.T) {
 		{"prefix never exceeds seven digits", Config{PhonePrefixDigits: 15}, testPhone, "", "+1202555", "US"},
 		{"prefix is sent without a known country", Config{}, "+99912345678", "", "+99912", ""},
 		{"stated country helps when the prefix is unknown", Config{}, "+99912345678", "XK", "+99912", "XK"},
+		{"the last four digits stay hidden", Config{PhonePrefixDigits: 7}, "+6831234", "", "+683", "NU"},
+		{"US national number", Config{DefaultCountryISO: "US"}, "(202) 555-0100", "", "+12025", "US"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, reply(200, allowBody), func(c *Config) {
@@ -488,6 +490,13 @@ func TestNilAndDisabledClients(t *testing.T) {
 		if err := c.Shutdown(ctx); err != nil {
 			t.Errorf("%s: Shutdown: %v", name, err)
 		}
+		//nolint:staticcheck // deliberately wrong
+		if err := c.Shutdown(nil); err != nil {
+			t.Errorf("%s: Shutdown(nil): %v", name, err)
+		}
+		if n := c.DroppedOutcomes(); n != 0 {
+			t.Errorf("%s: DroppedOutcomes = %d", name, n)
+		}
 		if !c.Config().Disabled {
 			t.Errorf("%s: Config().Disabled = false", name)
 		}
@@ -498,10 +507,37 @@ func TestEvaluateInputNeverPrintsIdentifiers(t *testing.T) {
 	in := fullInput()
 	in.Phone, in.AccountID, in.IdempotencyKey = testPhone, testAccount, "otp:"+testPhone
 	var logs logBuffer
-	logs.logger().Info("evaluating", "input", in)
-	out := fmt.Sprintf("%v %+v %#v %s", in, in, &in, in) + logs.String()
+	logs.logger().Info("evaluating", "input", in, "pointer", &in)
+	encoded, err := json.Marshal(map[string]any{"input": in, "pointer": &in, "nested": struct{ In EvaluateInput }{in}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := fmt.Sprintf("%v %+v %#v %s", in, in, &in, in) + logs.String() + string(encoded)
 	assertNoLeaks(t, out)
-	if !strings.Contains(out, testIP) || !strings.Contains(out, Redacted) {
+	if strings.Contains(out, testIP) {
+		t.Errorf("the IP address must not be printed: %s", out)
+	}
+	if !strings.Contains(out, "evt_1") || !strings.Contains(out, Redacted) || !strings.Contains(string(encoded), "t13d1516h2") {
 		t.Errorf("other fields should stay visible: %s", out)
+	}
+}
+
+func TestUnreadablePhoneNumbersAreReported(t *testing.T) {
+	f := newFixture(t, allow, func(c *Config) { c.DefaultCountryISO = "US" })
+	for range 3 {
+		f.EvaluateOTPSend(context.Background(), EvaluateInput{IP: testIP, Phone: "555-0100"})
+	}
+	f.EvaluateOTPSend(context.Background(), EvaluateInput{IP: testIP, Phone: " "})
+	if n := f.logs.count(slog.LevelWarn, "phone number could not be normalized"); n != 1 {
+		t.Errorf("%d records, want one per interval: %s", n, f.logs)
+	}
+	f.clock.Advance(rateLimitInterval)
+	f.EvaluateOTPSend(context.Background(), EvaluateInput{IP: testIP, Phone: "555-0100"})
+	if n := f.logs.count(slog.LevelWarn, `"suppressed":2`); n != 1 {
+		t.Errorf("the next record must count the suppressed ones: %s", f.logs)
+	}
+	assertNoLeaks(t, f.logs.String())
+	if strings.Contains(f.logs.String(), "5550100") {
+		t.Errorf("the number is logged: %s", f.logs)
 	}
 }

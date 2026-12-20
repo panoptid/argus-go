@@ -165,3 +165,84 @@ func TestOversizedResponseIsRefused(t *testing.T) {
 		t.Errorf("decision = %+v", d)
 	}
 }
+
+// countingTransport counts how often the idle connections are retired.
+type countingTransport struct {
+	*http.Transport
+	flushes atomic.Int64
+}
+
+func (t *countingTransport) CloseIdleConnections() {
+	t.flushes.Add(1)
+	t.Transport.CloseIdleConnections()
+}
+
+// TestStaleConnectionsAreFlushedSparingly: the pool is flushed after a pooled
+// connection swallowed a request within the SDK's own timeout, at most once per
+// interval, and never because the caller's deadline was short.
+func TestStaleConnectionsAreFlushedSparingly(t *testing.T) {
+	var hang atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only a request read to the end notices that the client went away.
+		_, _ = io.Copy(io.Discard, r.Body)
+		if hang.Load() {
+			<-r.Context().Done()
+			return
+		}
+		allow(w, r)
+	}))
+	defer server.Close()
+	newClient := func() (*Client, *countingTransport) {
+		cfg := testConfig(server.URL)
+		cfg.EvalTimeout, cfg.BreakerFailureThreshold = 100*time.Millisecond, 1000
+		c, err := New(cfg, WithLogger((&logBuffer{}).logger()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		counting := &countingTransport{Transport: transport.New(5*time.Second, nil)}
+		c.http.Transport = counting
+		return c, counting
+	}
+	evaluate := func(c *Client, ctx context.Context, hung bool, want Reason) {
+		t.Helper()
+		hang.Store(hung)
+		if d := c.EvaluateOTPSend(ctx, EvaluateInput{IP: testIP}); d.FailOpenReason != want {
+			t.Fatalf("reason = %q, want %q (%v)", d.FailOpenReason, want, d.Err)
+		}
+	}
+
+	t.Run("own timeout", func(t *testing.T) {
+		c, counting := newClient()
+		evaluate(c, context.Background(), false, "")
+		evaluate(c, context.Background(), true, ReasonTransportError) // on the pooled connection
+		evaluate(c, context.Background(), false, "")                  // flushes first
+		evaluate(c, context.Background(), false, "")                  // a pooled connection answers
+		evaluate(c, context.Background(), true, ReasonTransportError) // again, too soon for a flush
+		evaluate(c, context.Background(), false, "")
+		if n := counting.flushes.Load(); n != 1 {
+			t.Errorf("%d flushes, want 1", n)
+		}
+	})
+	t.Run("no answer since the last flush", func(t *testing.T) {
+		c, counting := newClient()
+		evaluate(c, context.Background(), false, "")
+		evaluate(c, context.Background(), true, ReasonTransportError)
+		evaluate(c, context.Background(), false, "") // flushes, on a new connection
+		evaluate(c, context.Background(), true, ReasonTransportError)
+		evaluate(c, context.Background(), false, "") // flushes again
+		if n := counting.flushes.Load(); n != 2 {
+			t.Errorf("%d flushes, want 2", n)
+		}
+	})
+	t.Run("caller deadline", func(t *testing.T) {
+		c, counting := newClient()
+		evaluate(c, context.Background(), false, "")
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		evaluate(c, ctx, true, ReasonCanceled)
+		evaluate(c, context.Background(), false, "")
+		if n := counting.flushes.Load(); n != 0 {
+			t.Errorf("%d flushes, want none", n)
+		}
+	})
+}

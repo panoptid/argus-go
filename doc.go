@@ -29,13 +29,14 @@
 // never return a Go error and never panic. When Argus gives no usable answer the
 // decision is allow, with FailOpen set and the cause in FailOpenReason and Err.
 // No call lasts longer than its configured timeout or the caller's context
-// deadline, whichever comes first.
+// deadline, whichever comes first, even with a shared [BreakerStore] that hangs.
 //
 // # Privacy
 //
 // Phone numbers, account identifiers and device identifiers never leave the
 // process. Argus receives a key-versioned HMAC-SHA256 of each (see
-// [EntityHasher]) and a phone prefix of at most seven digits.
+// [EntityHasher]) and a phone prefix of at most seven digits that never includes
+// the last four digits of the number.
 //
 // # Concurrency
 //

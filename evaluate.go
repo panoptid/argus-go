@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -80,8 +81,10 @@ type EvaluateInput struct {
 	// a trusted header; r.RemoteAddr would be the proxy.
 	IP string
 
-	// Phone is the number as typed. It is normalized and hashed locally and never
-	// sent.
+	// Phone is the number the code goes to. It is normalized and hashed locally
+	// and never sent. Pass the exact E.164 number you hand to your SMS gateway
+	// whenever you have it: what users type is ambiguous, and a number that
+	// cannot be read costs the phone signals of the evaluation.
 	Phone string
 	// PhoneCountryISO is the ISO 3166-1 alpha-2 country of Phone, when known. It
 	// takes precedence over Config.DefaultCountryISO.
@@ -108,21 +111,37 @@ type EvaluateInput struct {
 	OccurredAt time.Time
 }
 
-// String implements fmt.Stringer with the identifiers masked.
-func (in EvaluateInput) String() string {
-	type plain EvaluateInput
+// plainEvaluateInput has the fields of EvaluateInput without its methods, so that
+// it can be formatted and encoded without recursion.
+type plainEvaluateInput EvaluateInput
+
+// masked returns in with the IP address and the identifiers masked.
+func (in EvaluateInput) masked() plainEvaluateInput {
+	in.IP = mask(in.IP)
 	in.Phone = mask(in.Phone)
 	in.AccountID = mask(in.AccountID)
 	in.DeviceID = mask(in.DeviceID)
 	in.IdempotencyKey = mask(in.IdempotencyKey)
-	return fmt.Sprintf("argus.EvaluateInput%+v", plain(in))
+	return plainEvaluateInput(in)
 }
 
-// GoString implements fmt.GoStringer with the identifiers masked.
+// String implements fmt.Stringer with the IP address and the identifiers masked.
+func (in EvaluateInput) String() string {
+	return fmt.Sprintf("argus.EvaluateInput%+v", in.masked())
+}
+
+// GoString implements fmt.GoStringer with the IP address and the identifiers
+// masked.
 func (in EvaluateInput) GoString() string { return in.String() }
 
-// LogValue implements slog.LogValuer with the identifiers masked.
+// LogValue implements slog.LogValuer with the IP address and the identifiers
+// masked.
 func (in EvaluateInput) LogValue() slog.Value { return slog.StringValue(in.String()) }
+
+// MarshalJSON implements json.Marshaler with the IP address and the identifiers
+// masked, so that an input never reaches a log or a queue in clear. It is not
+// meant for storage: the masked values cannot be read back.
+func (in EvaluateInput) MarshalJSON() ([]byte, error) { return json.Marshal(in.masked()) }
 
 // Decision is the answer to an evaluation. It can be stored as JSON next to the
 // OTP or session it belongs to.
@@ -309,9 +328,12 @@ func (c *Client) evaluateRequest(ctx context.Context, event EventType, ip string
 		// country: Argus derives the country from it.
 		attributes.PhonePrefix, _ = SafePhonePrefix(e164, c.cfg.PhonePrefixDigits)
 		attributes.PhoneCountryISO, _ = CountryISOFromPhonePrefix(e164)
-	} else if in.Phone != "" {
-		c.log.log(ctx, slog.LevelDebug, "argus: phone number could not be normalized, phone signals omitted",
-			slog.String("event_type", string(event)))
+	} else if strings.TrimSpace(in.Phone) != "" {
+		if suppressed, ok := c.phoneLog.allow(c.clock.Now()); ok {
+			c.log.log(ctx, slog.LevelWarn, "argus: phone number could not be normalized, phone signals omitted; "+
+				"pass the E.164 number you send the code to, or set PhoneCountryISO or Config.DefaultCountryISO",
+				slog.String("event_type", string(event)), slog.Int64("suppressed", suppressed))
+		}
 	}
 	if attributes.PhoneCountryISO == "" {
 		attributes.PhoneCountryISO, _ = parseCountryISO(in.PhoneCountryISO)

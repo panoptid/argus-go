@@ -1,8 +1,11 @@
 package argus
 
 import (
+	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,6 +18,27 @@ type Clock interface {
 type systemClock struct{}
 
 func (systemClock) Now() time.Time { return time.Now() }
+
+// safeClock shields the client from a Clock that panics: the system time stands
+// in, and the first panic is logged.
+type safeClock struct {
+	clock    Clock
+	log      *logger
+	panicked atomic.Bool
+}
+
+func (c *safeClock) Now() (now time.Time) {
+	defer func() {
+		if r := recover(); r != nil {
+			if !c.panicked.Swap(true) {
+				c.log.log(context.Background(), slog.LevelError, "argus: the Clock panicked, using the system clock instead",
+					slog.String("type", fmt.Sprintf("%T", r)))
+			}
+			now = time.Now()
+		}
+	}()
+	return c.clock.Now()
+}
 
 // Option replaces a collaborator of a [Client]. Passing nil to any option keeps
 // the default.

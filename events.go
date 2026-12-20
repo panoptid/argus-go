@@ -142,25 +142,43 @@ func (c *Client) RecordOutcome(ctx context.Context, in OutcomeInput) (result Eve
 	return EventOutcomeResult{Accepted: *out.Accepted, Deduplicated: out.Deduplicated}
 }
 
+// outcomeRetryDelay is the pause before an asynchronous outcome report is sent a
+// second time.
+const outcomeRetryDelay = 250 * time.Millisecond
+
 // RecordOutcomeAsync sends an outcome in the background, so that the user does not
 // wait for it. Cancelling ctx afterwards, as net/http does when a handler returns,
 // does not stop the report; values in ctx stay available to the logger.
 //
+// A report that fails with a transport error is sent once more after a short
+// pause, unless the circuit breaker opened meanwhile; Argus deduplicates it. A
+// report that is lost all the same is counted by [Client.DroppedOutcomes] and
+// logged at warning level, at most once every ten seconds.
+//
 // It never blocks. It returns false when nothing was queued: the client is disabled
 // or shut down, or Config.MaxAsyncOutcomes reports are in flight already. Call
 // [Client.Shutdown] before the process exits, or reports in flight are lost.
-func (c *Client) RecordOutcomeAsync(ctx context.Context, in OutcomeInput) bool {
+func (c *Client) RecordOutcomeAsync(ctx context.Context, in OutcomeInput) (queued bool) {
 	if c.disabled() {
 		return false
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			c.logPanic(ctx, "events", r)
+			queued = false
+		}
+	}()
+	if in.OccurredAt.IsZero() {
+		in.OccurredAt = c.clock.Now() // when it happened, not when the report runs
+	}
+
 	select {
 	case c.asyncSlots <- struct{}{}:
 	default:
-		c.log.log(ctx, slog.LevelWarn, "argus: too many outcome reports in flight, dropping one",
-			slog.String("event_type", string(in.Type)), slog.Int("limit", cap(c.asyncSlots)))
+		c.dropOutcome(ctx, in, "queue_full", slog.Int("limit", cap(c.asyncSlots)))
 		return false
 	}
 
@@ -168,23 +186,70 @@ func (c *Client) RecordOutcomeAsync(ctx context.Context, in OutcomeInput) bool {
 	if c.asyncDone {
 		c.asyncMu.Unlock()
 		<-c.asyncSlots
-		c.log.log(ctx, slog.LevelWarn, "argus: client is shut down, dropping an outcome report",
-			slog.String("event_type", string(in.Type)))
+		c.dropOutcome(ctx, in, "shut_down")
 		return false
 	}
 	c.asyncGroup.Add(1)
 	c.asyncMu.Unlock()
 
-	if in.OccurredAt.IsZero() {
-		in.OccurredAt = c.clock.Now() // when it happened, not when the report runs
-	}
 	ctx = context.WithoutCancel(ctx)
 	go func() {
 		defer c.asyncGroup.Done()
 		defer func() { <-c.asyncSlots }()
-		c.RecordOutcome(ctx, in)
+		defer func() {
+			if r := recover(); r != nil {
+				c.logPanic(ctx, "events", r)
+				c.dropOutcome(ctx, in, string(ReasonInternalError))
+			}
+		}()
+		c.deliverOutcome(ctx, in)
 	}()
 	return true
+}
+
+// deliverOutcome sends an asynchronous report, a second time after a transport
+// error while the breaker of the route is still closed.
+func (c *Client) deliverOutcome(ctx context.Context, in OutcomeInput) {
+	result := c.RecordOutcome(ctx, in)
+	if result.Reason == ReasonTransportError && c.breakers[routeEvents].closed() {
+		pause := time.NewTimer(outcomeRetryDelay)
+		<-pause.C
+		if retried := c.RecordOutcome(ctx, in); retried.Reason != ReasonBreakerOpen {
+			result = retried
+		}
+	}
+	// Nothing is lost when there was nothing to report or Argus answered.
+	if result.Err == nil || result.Reason == ReasonMissingDecisionID {
+		return
+	}
+	c.dropOutcome(ctx, in, string(result.Reason))
+}
+
+// DroppedOutcomes returns the number of outcome reports passed to
+// [Client.RecordOutcomeAsync] that never reached Argus: too many were in flight,
+// the client was shut down, the circuit breaker was open, or the report failed
+// twice. Reports without a decision id are not counted. Export it as a metric:
+// lost otp.verify reports look like codes nobody verified.
+func (c *Client) DroppedOutcomes() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.droppedOutcomes.Load()
+}
+
+// dropOutcome counts a lost asynchronous report and logs it, rate-limited.
+func (c *Client) dropOutcome(ctx context.Context, in OutcomeInput, reason string, attrs ...slog.Attr) {
+	if strings.TrimSpace(in.DecisionID) == "" {
+		return // the normal consequence of a fail-open decision: nothing to report
+	}
+	total := c.droppedOutcomes.Add(1)
+	suppressed, ok := c.dropLog.allow(c.clock.Now())
+	if !ok {
+		return
+	}
+	attrs = append(attrs, slog.String("event_type", string(in.Type)), slog.String("reason", reason),
+		slog.Int64("dropped_total", total), slog.Int64("suppressed", suppressed))
+	c.log.log(ctx, slog.LevelWarn, "argus: outcome report lost, dropping it", attrs...)
 }
 
 type outcomeRequest struct {
