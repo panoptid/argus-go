@@ -1,0 +1,163 @@
+package argus
+
+import "testing"
+
+// Every phone number in this file is synthetic.
+func TestDefaultPhoneNormalizer(t *testing.T) {
+	for _, tc := range []struct{ name, raw, country, want string }{
+		{"E.164", "+6281200000123", "", "+6281200000123"},
+		{"punctuation", "+62 812-0000-0123", "", "+6281200000123"},
+		{"dots", "+62.812.0000.0123", "", "+6281200000123"},
+		{"international ignores the country", "+6281200000123", "RU", "+6281200000123"},
+		{"00 prefix", "0062 812 0000 0123", "", "+6281200000123"},
+		{"00 prefix ignores the country", "0062 812 0000 0123", "RU", "+6281200000123"},
+		{"bracketed trunk zero", "+44 (0) 7700 900123", "", "+447700900123"},
+		{"digits only are international", "6281200000123", "", "+6281200000123"},
+		{"NANP", "+1 (202) 555-0100", "", "+12025550100"},
+
+		{"RU trunk 8", "8 (900) 000-01-23", "RU", "+79000000123"},
+		{"KZ trunk 8", "8 700 000 01 23", "KZ", "+77000000123"},
+		{"lower-case country", "8 (900) 000-01-23", "ru", "+79000000123"},
+		{"8 without a country is left alone", "89000000123", "", "+89000000123"},
+		{"8 with another country is left alone", "89000000123", "VN", "+89000000123"},
+		{"Vietnam is not rewritten to +7", "84912345678", "", "+84912345678"},
+		{"Cambodia is not rewritten to +7", "85512345678", "KH", "+85512345678"},
+		{"China is not rewritten to +7", "8613800000123", "CN", "+8613800000123"},
+		{"RU, 8 with nine digits is left alone", "8900000012", "RU", "+8900000012"},
+		{"RU, already international", "79000000123", "RU", "+79000000123"},
+
+		{"Indonesia", "0812-0000-0123", "ID", "+6281200000123"},
+		{"Vietnam", "0912 345 678", "VN", "+84912345678"},
+		{"Cambodia", "012 345 678", "KH", "+85512345678"},
+		{"Philippines", "0917 123 4567", "PH", "+639171234567"},
+		{"Bangladesh", "01712-345678", "BD", "+8801712345678"},
+		{"Iran", "0912 000 0123", "IR", "+989120000123"},
+		{"Nigeria", "0803 000 0123", "NG", "+2348030000123"},
+		{"United Kingdom", "07700 900123", "GB", "+447700900123"},
+		{"Belarus trunk 80", "8 029 000-01-23", "BY", "+375290000123"},
+		{"national format needs a country", "08120000123", "", ""},
+		{"country without a trunk rule", "2025550100", "US", "+2025550100"},
+
+		{"Persian digits", "\u06f0\u06f9\u06f1\u06f2 \u06f0\u06f0\u06f0 \u06f0\u06f1\u06f2\u06f3", "IR", "+989120000123"},
+		{"Arabic digits", "+\u0662\u0660\u0661\u0660\u0660\u0660\u0660\u0660\u0661\u0662\u0663\u0664", "", "+201000001234"},
+		{"Bengali digits", "\u09e6\u09e7\u09ed\u09e7\u09e8-\u09e9\u09ea\u09eb\u09ec\u09ed\u09ee", "BD", "+8801712345678"},
+		{"Thai digits", "\u0e50\u0e58\u0e51 \u0e50\u0e50\u0e50 \u0e50\u0e51\u0e52\u0e53", "TH", "+66810000123"},
+		{"Myanmar digits", "\u1040\u1049 \u1041\u1042\u1043\u1044 \u1045\u1046\u1047\u1048", "MM", "+95912345678"},
+		{"Khmer digits", "\u17e0\u17e1\u17e2 \u17e3\u17e4\u17e5 \u17e6\u17e7\u17e8", "KH", "+85512345678"},
+		{"Lao digits", "\u0ed0\u0ed2\u0ed0 \u0ed5\u0ed5\u0ed5\u0ed5 \u0ed0\u0ed1\u0ed2\u0ed3", "LA", "+8562055550123"},
+		{"Devanagari digits", "\u0966\u096f\u096e\u096d\u096c\u096b \u096a\u0969\u0968\u0967\u0966", "IN", "+919876543210"},
+		{"full-width digits", "\uff0b\uff11\uff12\uff10\uff12\uff15\uff15\uff15\uff10\uff11\uff10\uff10", "", "+12025550100"},
+
+		{"empty", "", "", ""},
+		{"blank", "  \t ", "RU", ""},
+		{"letters", "not a phone", "RU", ""},
+		{"too short", "+12345", "", ""},
+		{"too long", "+1234567890123456", "", ""},
+		{"zero after plus", "+0812000012", "", ""},
+		{"plus only", "+", "", ""},
+		{"double zero only", "00", "", ""},
+		{"two pluses", "++6281200000123", "", ""},
+		{"plus inside", "+62+81200000123", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := DefaultPhoneNormalizer{}.NormalizePhone(tc.raw, tc.country)
+			if got != tc.want || ok != (tc.want != "") {
+				t.Errorf("NormalizePhone(%q, %q) = %q, %v; want %q", tc.raw, tc.country, got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func FuzzDefaultPhoneNormalizer(f *testing.F) {
+	for _, seed := range []string{"+62 812-0000-0123", "0812-0000-0123", "8 (900) 000-01-23", "\u06f0\u06f9\u06f1\u06f2", "+44 (0) 7700", "\xff+1"} {
+		f.Add(seed, "ID")
+	}
+	f.Fuzz(func(t *testing.T, raw, country string) {
+		e164, ok := DefaultPhoneNormalizer{}.NormalizePhone(raw, country)
+		if ok != isE164(e164) {
+			t.Fatalf("NormalizePhone(%q, %q) = %q, %v", raw, country, e164, ok)
+		}
+		if !ok {
+			return
+		}
+		again, ok := DefaultPhoneNormalizer{}.NormalizePhone(e164, country)
+		if !ok || again != e164 {
+			t.Fatalf("not idempotent: %q became %q", e164, again)
+		}
+		for digits := -1; digits <= 20; digits++ {
+			prefix, ok := SafePhonePrefix(e164, digits)
+			if !ok || len(prefix)-1 > 7 || len(prefix)-1 < 2 {
+				t.Fatalf("SafePhonePrefix(%q, %d) = %q, %v", e164, digits, prefix, ok)
+			}
+		}
+	})
+}
+
+func TestSafePhonePrefix(t *testing.T) {
+	for digits, want := range map[int]string{
+		-3: "+62", 0: "+62", 2: "+62", 5: "+62812", 7: "+6281200", 8: "+6281200", 99: "+6281200",
+	} {
+		if got, ok := SafePhonePrefix("+6281200000123", digits); !ok || got != want {
+			t.Errorf("SafePhonePrefix(%d) = %q, %v; want %q", digits, got, ok, want)
+		}
+	}
+	if got, ok := SafePhonePrefix("+1234567", 7); !ok || got != "+1234567" {
+		t.Errorf("shortest E.164: %q, %v", got, ok)
+	}
+	for _, bad := range []string{"", "+", "6281200000123", "+0812000012", "+62812", "+62812000001234567"} {
+		if got, ok := SafePhonePrefix(bad, 5); ok {
+			t.Errorf("SafePhonePrefix(%q) = %q, want none", bad, got)
+		}
+	}
+}
+
+// TestCountryISOFromPhonePrefix mirrors the test cases of the Argus server.
+func TestCountryISOFromPhonePrefix(t *testing.T) {
+	for prefix, want := range map[string]string{
+		"+62812": "ID", "+35988": "BG", "+60123": "MY", "+99450": "AZ", "+99559": "GE", "+99290": "TJ",
+		"+66812": "TH", "+37491": "AM", "+63917": "PH", "+51987": "PE", "+57300": "CO", "+54911": "AR",
+		"+55119": "BR", "+88017": "BD", "+90532": "TR", "+84912": "VN", "+99655": "KG", "+27821": "ZA",
+		"+37529": "BY", "+85512": "KH", "+85620": "LA", "+25571": "TZ", "+67855": "VU", "+99890": "UZ",
+		"+95979": "MM", "+67077": "TL", "+98912": "IR", "+49151": "DE", "+33612": "FR", "+23480": "NG",
+		"+38050": "UA", "+24712": "SH",
+		// +7 is split between Kazakhstan and Russia.
+		"+77086": "KZ", "+76012": "KZ", "+79165": "RU", "+74951": "RU",
+		// +1 is split between some twenty-five countries.
+		"+12125": "US", "+14155": "US", "+14165": "CA", "+16045": "CA", "+12575": "CA", "+13875": "CA",
+		"+18515": "CA", "+18765": "JM", "+17875": "PR", "+18095": "DO", "+18295": "DO", "+18495": "DO",
+		"+14": "", "+180": "", "+10125": "",
+		// +44 covers the Crown Dependencies.
+		"+44770": "GB", "+441481": "GG", "+447781": "GG", "+441534": "JE", "+447797": "JE",
+		"+441624": "IM", "+447624": "IM",
+		// Invalid or unassigned.
+		"": "", "62812": "", "+62abc": "", "+7": "", "+99912": "",
+	} {
+		got, ok := CountryISOFromPhonePrefix(prefix)
+		if got != want || ok != (want != "") {
+			t.Errorf("CountryISOFromPhonePrefix(%q) = %q, %v; want %q", prefix, got, ok, want)
+		}
+	}
+}
+
+// TestCountryTablesAreComplete catches an accidental edit of the tables, which must
+// stay identical to the server's. Update the sizes together with the tables.
+func TestCountryTablesAreComplete(t *testing.T) {
+	for name, tc := range map[string]struct {
+		table      map[string]string
+		size, keys int
+	}{
+		"e164TwoDigit":      {e164TwoDigit, 54, 2},
+		"e164ThreeDigit":    {e164ThreeDigit, 161, 3},
+		"ukCrownDependency": {ukCrownDependency, 11, 6},
+		"nanpNonUS":         {nanpNonUS, 84, 4},
+	} {
+		if len(tc.table) != tc.size {
+			t.Errorf("%s has %d entries, want %d", name, len(tc.table), tc.size)
+		}
+		for key, iso := range tc.table {
+			if len(key) != tc.keys || !countryPattern.MatchString(iso) {
+				t.Errorf("%s[%q] = %q is malformed", name, key, iso)
+			}
+		}
+	}
+}

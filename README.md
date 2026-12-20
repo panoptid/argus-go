@@ -1,0 +1,471 @@
+# PanoptID Argus Go SDK
+
+[![CI](https://github.com/panoptid/argus-go/actions/workflows/ci.yml/badge.svg)](https://github.com/panoptid/argus-go/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/panoptid/argus-go.svg)](https://pkg.go.dev/github.com/panoptid/argus-go)
+[![Go 1.22+](https://img.shields.io/badge/go-1.22%2B-00ADD8.svg)](go.mod)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+The official Go client for **PanoptID Argus**, a real-time antifraud API for OTP and
+login flows. Before you send an SMS code or accept a login, you ask Argus; it answers
+`allow`, `challenge` or `block`. Afterwards you report what happened (the code was
+verified, the login failed), and that feedback is what makes SMS pumping and credential
+stuffing visible.
+
+```text
+your service                              Argus
+   |  1. EvaluateOTPSend(ip, phone, ...)    |
+   |--------------------------------------->|   hashes only, never the phone number
+   |        allow | challenge | block       |
+   |<---------------------------------------|
+   |  2. send the OTP (or not)              |
+   |  3. RecordOTPVerify(decision id)       |
+   |--------------------------------------->|
+```
+
+- **No dependencies.** Standard library only, Go 1.22 or newer.
+- **Fails open, always.** A timeout, an outage or a rejected key never stops your user:
+  the decision is `allow`, and the cause is in the result and in the log.
+- **Private by construction.** Phone numbers, account ids and device ids are hashed with
+  HMAC-SHA256 in your process. Argus receives the hashes and a short phone prefix.
+- **Circuit breaker.** During an outage a handful of requests wait for a timeout, not
+  every one of them.
+- **`argus-doctor`**, a command that tells you which timeouts fit your server.
+
+## Contents
+
+- [Installation](#installation)
+- [Quick start: OTP](#quick-start-otp)
+- [Quick start: login](#quick-start-login)
+- [IP intelligence](#ip-intelligence)
+- [Configuration](#configuration)
+- [Timeouts](#timeouts)
+- [When Argus gives no answer](#when-argus-gives-no-answer)
+- [Privacy and hashing](#privacy-and-hashing)
+- [Phone numbers](#phone-numbers)
+- [argus-doctor](#argus-doctor)
+- [Testing your integration](#testing-your-integration)
+- [Versioning, contributing, security, license](#versioning-contributing-security-license)
+
+## Installation
+
+```bash
+go get github.com/panoptid/argus-go
+```
+
+```go
+import "github.com/panoptid/argus-go" // package argus
+```
+
+You need an API key from PanoptID and an HMAC secret that you generate yourself and
+keep:
+
+```bash
+openssl rand -hex 32
+```
+
+## Quick start: OTP
+
+Create one client per process and share it. It owns the connection pool and the circuit
+breaker, and is safe for concurrent use.
+
+```go
+client, err := argus.New(argus.Config{
+	APIKey:            os.Getenv("ARGUS_API_KEY"),
+	HMACSecret:        os.Getenv("ARGUS_HMAC_SECRET"),
+	DefaultCountryISO: "ID", // optional: reads 0812... as +62812...
+})
+if err != nil {
+	log.Fatal(err) // only configuration errors, only here
+}
+```
+
+Ask before you send the code:
+
+```go
+decision := client.EvaluateOTPSend(r.Context(), argus.EvaluateInput{
+	IP:       clientIP, // the end user's address, see the note below
+	Phone:    phone,    // hashed locally, never sent
+	DeviceID: deviceID, // optional, hashed locally, never sent
+	Channel:  argus.ChannelSMS,
+})
+
+switch {
+case decision.Blocked():
+	http.Error(w, "Please try again later.", http.StatusTooManyRequests)
+	return
+case decision.Challenged():
+	// Ask for a CAPTCHA first, then send the code.
+}
+
+// Send the OTP and store decision.DecisionID next to it.
+```
+
+Report what happened. The share of codes that get verified is the strongest signal
+against SMS pumping, so report **every** successful verification:
+
+```go
+client.RecordOutcomeAsync(r.Context(), argus.OutcomeInput{
+	DecisionID: storedDecisionID,
+	Type:       argus.OutcomeOTPVerify,
+})
+```
+
+`RecordOutcomeAsync` returns at once and survives the end of the HTTP request. Deliver
+the reports in flight before the process exits:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+_ = client.Shutdown(ctx)
+```
+
+In a queue worker or a command use the synchronous methods: `RecordOTPVerify`,
+`RecordOTPSendFailed` and `RecordOutcome`. All of them accept the empty decision id that
+a fail-open decision has, and skip it.
+
+> **Pass the end user's IP address, without a port.** `r.RemoteAddr` includes a port, and
+> behind a load balancer it is the balancer's address. Take the address from a header that
+> your own proxy sets, and never trust one that a client can send. An address with a port
+> is refused, with `FailOpenReason` `invalid_ip`.
+
+## Quick start: login
+
+```go
+decision := client.EvaluateLoginAttempt(r.Context(), argus.EvaluateInput{
+	IP:        clientIP,
+	AccountID: login, // hashed locally, never sent
+	Channel:   argus.ChannelWeb,
+	JA4:       r.Header.Get("X-JA4"), // optional: the TLS fingerprint from your own proxy
+})
+if decision.Blocked() {
+	http.Error(w, "Please try again later.", http.StatusTooManyRequests)
+	return
+}
+
+if checkPassword(login, password) {
+	client.RecordLoginSucceeded(ctx, decision.DecisionID)
+} else {
+	client.RecordLoginFailed(ctx, decision.DecisionID)
+}
+```
+
+When you learn the truth later, tell Argus: `RecordFraudConfirmed` for confirmed fraud,
+`RecordFalsePositive` for a legitimate user who was challenged or blocked.
+
+## IP intelligence
+
+`NetIntel` and `Lookup` return an ordinary Go error, always an `*argus.Error`:
+
+```go
+intel, err := client.NetIntel(ctx, "203.0.113.42")
+if err != nil {
+	return err
+}
+if intel.NetType != nil && intel.NetType.Kind == "hosting" {
+	// a data centre address, unusual for a person
+}
+```
+
+`Lookup` reads the public geolocation record. It sends no API key:
+
+```go
+record, err := client.Lookup(ctx, "198.51.100.10", argus.WithLocale("de"))
+if errors.Is(err, argus.ErrNotFound) {
+	// no record for this address
+}
+```
+
+## Configuration
+
+Only `APIKey` and `HMACSecret` are required. Every zero field takes its default.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `BaseURL` | `https://api.panoptid.online` | HTTPS only; `http://` is accepted for loopback |
+| `APIKey` | | Bearer token of your application |
+| `HMACSecret` | | Keys the hashing of identifiers, used byte for byte |
+| `HMACKeyVersion` | `v1` | Label of the secret: `v1`, `v2`, ... |
+| `DefaultCountryISO` | none | Country of phone numbers typed in national format |
+| `PhonePrefixDigits` | `5` | Digits of `phone_prefix`, 2 to 7 |
+| `ConnectTimeout` | `300ms` | DNS, TCP and TLS together, at most `EvalTimeout` |
+| `EvalTimeout` | `500ms` | One whole evaluation |
+| `EventsTimeout` | `1s` | One whole outcome report |
+| `NetIntelTimeout` | `1s` | One `NetIntel` or `Lookup` call |
+| `BreakerFailureThreshold` | `5` | Consecutive failures that open the circuit breaker |
+| `BreakerOpenDuration` | `15s` | How long it stays open |
+| `IdempotencyKeyPrefix` | none | Keeps applications that share an API key apart |
+| `MaxAsyncOutcomes` | `256` | Limit of outcome reports in flight |
+| `Disabled` | `false` | Allow everything without network access |
+
+Timeouts are clamped to 20 ms to 10 s. A shorter deadline on the context you pass in
+always wins.
+
+Options replace collaborators:
+
+| Option | Default |
+|---|---|
+| `WithLogger(*slog.Logger)` | `slog.Default()` |
+| `WithHTTPClient(*http.Client)` | a tuned keep-alive HTTP/2 pool that honours `HTTPS_PROXY` |
+| `WithBreakerStore(BreakerStore)` | process memory |
+| `WithPhoneNormalizer(PhoneNormalizer)` | `DefaultPhoneNormalizer` |
+| `WithClock(Clock)` | the system clock |
+
+With your own HTTP client, connection settings (`ConnectTimeout`, the TLS minimum) are up
+to its transport. Redirects stay disabled.
+
+## Timeouts
+
+A timeout that is too short is the most common integration mistake: every call fails open
+and Argus protects nothing. The defaults suit a server up to about 70 ms away from the
+endpoint. For others, start from the round-trip time:
+
+| Round trip to Argus | `ConnectTimeout` | `EvalTimeout` | `EventsTimeout` |
+|---|---|---|---|
+| under 10 ms | 100 ms | 150 ms | 300 ms |
+| 10 to 70 ms (defaults) | 300 ms | 500 ms | 1000 ms |
+| 70 to 150 ms | 400 ms | 600 ms | 1200 ms |
+| 150 to 210 ms | 500 ms | 600 ms | 1200 ms |
+
+A running service keeps its connection open, so a call costs about one round trip. A new
+connection costs two or three more, for TCP and TLS. At 150 to 210 ms the first request after a
+quiet period may therefore fail open; the connection it started is kept for the next one.
+Use 700 / 1000 / 2000 ms if even that request must be evaluated.
+
+Do not guess: run [`argus-doctor`](#argus-doctor) on the production host.
+
+## When Argus gives no answer
+
+`EvaluateOTPSend` and `EvaluateLoginAttempt` return no error and never panic. Without a
+usable answer the decision is `allow`, `FailOpen` is `true`, `FailOpenReason` is a stable
+string for your metrics, and `Err` is the cause:
+
+```go
+if decision.FailOpen {
+	metrics.Inc("argus_fail_open", string(decision.FailOpenReason))
+}
+if errors.Is(decision.Err, argus.ErrBreakerOpen) {
+	// for callers that want to apply rules of their own meanwhile
+}
+```
+
+| `FailOpenReason` | Cause | Log level | Circuit breaker |
+|---|---|---|---|
+| `transport_error` | Timeout, connection or TLS failure | warn | counts as a failure |
+| `http_503` and other 5xx | Argus is in trouble | warn | counts as a failure |
+| `http_301` and other 3xx | Redirect refused, `BaseURL` is wrong | warn | counts as a failure |
+| `invalid_response` | Not an Argus response | warn | counts as a failure |
+| `rate_limited` | 429 | warn | opens for `Retry-After`, 1 s to 5 min |
+| `http_401`, `http_403`, `http_404` | Wrong API key or `BaseURL` | **error** | opens at once |
+| `http_422` and other 4xx | Request rejected, e.g. the clock is off | error | no effect |
+| `breaker_open` | Skipped while the breaker is open | warn, once per period | |
+| `canceled` | Your context ended first | debug or warn | no effect |
+| `invalid_ip`, `invalid_event_type` | Nothing was sent | warn | no effect |
+| `disabled` | `Config.Disabled` | none | |
+| `internal_error` | A panic was recovered | error | no effect |
+
+Alert on the error level: a wrong API key looks healthy from the outside, because
+everything is allowed.
+
+After `BreakerOpenDuration` one request per process tests the endpoint while the others
+keep failing open. If it succeeds, the breaker closes.
+
+### Sharing the breaker between processes
+
+State in process memory is right for a long-lived service. For many short-lived processes,
+implement `BreakerStore` on Redis or Valkey, here with
+[go-redis](https://github.com/redis/go-redis):
+
+<details>
+<summary>RedisBreakerStore</summary>
+
+```go
+type RedisBreakerStore struct{ Client *redis.Client }
+
+func (s RedisBreakerStore) Load(ctx context.Context, key string) (argus.BreakerState, error) {
+	fields, err := s.Client.HGetAll(ctx, key).Result() // empty when the key does not exist
+	if err != nil {
+		return argus.BreakerState{}, err
+	}
+	var state argus.BreakerState
+	state.Failures, _ = strconv.Atoi(fields["failures"])
+	if ms, _ := strconv.ParseInt(fields["open_until"], 10, 64); ms > 0 {
+		state.OpenUntil = time.UnixMilli(ms)
+	}
+	return state, nil
+}
+
+func (s RedisBreakerStore) AddFailure(ctx context.Context, key string, ttl time.Duration) (int, error) {
+	pipe := s.Client.TxPipeline()
+	failures := pipe.HIncrBy(ctx, key, "failures", 1)
+	pipe.PExpire(ctx, key, ttl)
+	_, err := pipe.Exec(ctx)
+	return int(failures.Val()), err
+}
+
+func (s RedisBreakerStore) ClearFailures(ctx context.Context, key string) error {
+	return s.Client.HDel(ctx, key, "failures").Err()
+}
+
+// A longer open period that is already stored wins.
+var openScript = redis.NewScript(`
+if tonumber(redis.call('HGET', KEYS[1], 'open_until') or 0) < tonumber(ARGV[2]) then
+  redis.call('HSET', KEYS[1], 'failures', ARGV[1], 'open_until', ARGV[2])
+  redis.call('PEXPIRE', KEYS[1], ARGV[3])
+end
+return 1`)
+
+func (s RedisBreakerStore) Open(ctx context.Context, key string, state argus.BreakerState, ttl time.Duration) error {
+	return openScript.Run(ctx, s.Client, []string{key},
+		state.Failures, state.OpenUntil.UnixMilli(), ttl.Milliseconds()).Err()
+}
+```
+
+</details>
+
+Each store operation may take 50 ms at most. A store that is down never stops an
+evaluation.
+
+## Privacy and hashing
+
+Phone numbers, account ids and device ids never leave your process. What Argus receives:
+
+| You pass | Argus receives |
+|---|---|
+| `Phone` | `phone_hash`, the first `PhonePrefixDigits` digits, the country |
+| `AccountID` | `account_hash` |
+| `DeviceID` | `device_hash` |
+| `IP`, `Channel`, `JA4`, `Attestation` | as given, after validation |
+| `EventID`, `IdempotencyKey` | as given: do not put personal data in them |
+
+A hash is the key version, a colon and the lowercase hexadecimal HMAC-SHA256:
+
+```text
+v1:hex(HMAC-SHA256(secret, "phone:"   + E.164 number))
+v1:hex(HMAC-SHA256(secret, "account:" + account id, trimmed, A-Z lower-cased))
+v1:hex(HMAC-SHA256(secret, "device:"  + device id, trimmed))
+```
+
+Trimming removes space, tab, line feed, carriage return, NUL and vertical tab.
+
+Use these vectors to check another implementation. The secret is
+`argus-example-hmac-secret-change-me`, the key version `v1`:
+
+| Kind | Input | Hash |
+|---|---|---|
+| phone | `+12025550100` | `v1:06bf8ce17689765d9dde5877a7900c0b3206b4eec711bcad1ed93447e68e0ac5` |
+| account | `user_42@example.com` | `v1:cd271772dee1fafb508a3abb967eae72dd6d4171d15cb573327a8a9849e5280a` |
+| device | `dev-9f8e7d6c` | `v1:7dec0f52d9b95fb4ad69a735d617dea3776e6d5cb8b82d688014668d2cc80649` |
+
+`argus.NewEntityHasher` produces the same hashes outside the client, for example in a data
+pipeline.
+
+**Keep the secret stable.** Argus recognizes a phone number by its hash, so a new secret
+starts every history from zero. If you must change it, raise `HMACKeyVersion` at the same
+time. Every service that reports to the same Argus application needs the same secret.
+
+**Logs** contain no secret, phone number, account id, device id, end-user IP address or
+response body. Printing, logging or JSON-encoding a `Config` shows `***REDACTED***` in place of both
+secrets.
+
+## Phone numbers
+
+The built-in normalizer turns what people type into E.164:
+
+| Input | `DefaultCountryISO` | Result |
+|---|---|---|
+| `+1 (202) 555-0100` | any | `+12025550100` |
+| `0012025550100` | any | `+12025550100` |
+| `0812 0000 0000` | `ID` | `+6281200000000` |
+| `8 900 000-00-00` | `RU` | `+79000000000` |
+
+It also reads Arabic, Persian, Devanagari, Bengali, Thai, Lao, Myanmar, Khmer and
+full-width digits. `PhoneCountryISO` on the input overrides `DefaultCountryISO` for one
+call.
+
+It knows trunk prefixes, not numbering plans. A national number written **without** its
+trunk prefix or country code, such as a ten-digit US number, is read as an international
+one. If your users type such numbers, add the country code yourself or plug in a phone
+number library with `WithPhoneNormalizer`. A number that cannot be read costs only the
+phone signals, not the evaluation.
+
+## argus-doctor
+
+Run it on the host that will run your service, before you go live:
+
+```bash
+export ARGUS_API_KEY=...
+go run github.com/panoptid/argus-go/cmd/argus-doctor@latest
+```
+
+Or build a static binary and copy it there:
+
+```bash
+CGO_ENABLED=0 go build ./cmd/argus-doctor
+```
+
+It measures new and pooled connections, recommends timeouts, checks the API key with a
+read-only call, verifies the hashing test vectors and compares the clock with the
+server's. Argus rejects evaluations from a clock that is more than five minutes off.
+
+A report from a host far away from the endpoint looks like this (the numbers are
+illustrative):
+
+```text
+PanoptID Argus doctor (argus-go 1.0.0)
+Endpoint: https://api.panoptid.online
+
+[ OK ] runtime      go1.24.0 linux/amd64
+[ OK ] hmac         All three HMAC-SHA256 test vectors match the specification.
+[ OK ] hmac-secret  ARGUS_HMAC_SECRET is set (64 bytes).
+[ OK ] config       The endpoint URL is acceptable.
+[ OK ] network      40 of 40 requests were answered over HTTP/2.0 and TLS 1.3.
+[INFO] cold         New connection: DNS+TCP+TLS p50 364 ms, p95 380 ms; whole request p50 546 ms, p95 560 ms.
+[INFO] keep-alive   Pooled connection: whole request p50 182 ms, p95 190 ms. This is what most calls of a running service cost.
+[ OK ] api-key      API key accepted; /v1/netintel/8.8.8.8 answered (AS15169 Google LLC).
+[ OK ] clock        This host is 1s ahead of the Argus clock; the limit is 5 minutes.
+
+Recommended timeouts for this host:
+
+	argus.Config{
+		ConnectTimeout: 600 * time.Millisecond,
+		EvalTimeout:    700 * time.Millisecond,
+		EventsTimeout:  1400 * time.Millisecond,
+	}
+
+Result: OK (0 failed, 0 warnings)
+```
+
+The recommendation leaves room for a whole cold request, so it can be more generous than
+the table above.
+
+| Option | Environment | Meaning |
+|---|---|---|
+| `--base-url` | `ARGUS_BASE_URL` | Endpoint, default `https://api.panoptid.online` |
+| `--api-key` | `ARGUS_API_KEY` | API key; prefer the environment, command lines are visible to other users |
+| `--samples` | | Measured requests per connection mode, 3 to 100, default 20 |
+| `--json` | | Report as JSON |
+| `--version` | | Print the version |
+
+The exit status is 0 when no check failed, 1 when one did and 2 on a usage error.
+
+## Testing your integration
+
+`Config{Disabled: true}` needs no credentials and no network: every decision is `allow`,
+with `FailOpenReason` `disabled`. To test the other verdicts, point `BaseURL` at an
+`httptest.Server`:
+
+```go
+server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	io.WriteString(w, `{"decision_id":"019400d6-5c00-7000-8000-000000000001","decision":"block"}`)
+}))
+defer server.Close()
+
+client, err := argus.New(argus.Config{BaseURL: server.URL, APIKey: "test", HMACSecret: "test"})
+```
+
+## Versioning, contributing, security, license
+
+This module follows [semantic versioning](https://semver.org/); changes are listed in
+[CHANGELOG.md](CHANGELOG.md). See [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull
+request and [SECURITY.md](SECURITY.md) to report a vulnerability. Released under the
+[MIT License](LICENSE).
