@@ -27,8 +27,8 @@ your service                              Argus
   the decision is `allow`, and the cause is in the result and in the log.
 - **Private by construction.** Phone numbers, account ids and device ids are hashed with
   HMAC-SHA256 in your process. Argus receives the hashes and a short phone prefix.
-- **Circuit breaker.** During an outage a handful of requests wait for a timeout, not
-  every one of them.
+- **Circuit breakers.** During an outage a handful of requests wait for a timeout, not
+  every one of them. Evaluations, outcome reports and IP intelligence each have their own.
 - **`argus-doctor`**, a command that tells you which timeouts fit your server.
 
 ## Contents
@@ -110,8 +110,11 @@ client.RecordOutcomeAsync(r.Context(), argus.OutcomeInput{
 })
 ```
 
-`RecordOutcomeAsync` returns at once and survives the end of the HTTP request. Deliver
-the reports in flight before the process exits:
+`RecordOutcomeAsync` returns at once and survives the end of the HTTP request. A report
+that fails with a transport error is sent once more after 250 ms while the circuit breaker
+is closed; Argus deduplicates it. Reports that are lost all the same are logged at warning
+level, at most once every ten seconds, and counted: export `client.DroppedOutcomes()` as a
+metric. Deliver the reports in flight before the process exits:
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -191,8 +194,10 @@ Only `APIKey` and `HMACSecret` are required. Every zero field takes its default.
 | `EvalTimeout` | `500ms` | One whole evaluation |
 | `EventsTimeout` | `1s` | One whole outcome report |
 | `NetIntelTimeout` | `1s` | One `NetIntel` or `Lookup` call |
-| `BreakerFailureThreshold` | `5` | Consecutive failures that open the circuit breaker |
+| `BreakerFailureThreshold` | `5` | Consecutive failures that open the circuit breaker of a route |
 | `BreakerOpenDuration` | `15s` | How long it stays open |
+| `BreakerMisconfigurationThreshold` | `2` | Consecutive 401, 403 or 404 responses that open it |
+| `BreakerMaxRetryAfter` | `30s` | Longest pause a 429 `Retry-After` may impose, 1 s to 5 min |
 | `IdempotencyKeyPrefix` | none | Keeps applications that share an API key apart |
 | `MaxAsyncOutcomes` | `256` | Limit of outcome reports in flight |
 | `Disabled` | `false` | Allow everything without network access |
@@ -254,8 +259,8 @@ if errors.Is(decision.Err, argus.ErrBreakerOpen) {
 | `http_503` and other 5xx | Argus is in trouble | warn | counts as a failure |
 | `http_301` and other 3xx | Redirect refused, `BaseURL` is wrong | warn | counts as a failure |
 | `invalid_response` | Not an Argus response | warn | counts as a failure |
-| `rate_limited` | 429 | warn | opens for `Retry-After`, 1 s to 5 min |
-| `http_401`, `http_403`, `http_404` | Wrong API key or `BaseURL` | **error** | opens at once |
+| `rate_limited` | 429 | warn | opens for `Retry-After`, 1 s to `BreakerMaxRetryAfter` |
+| `http_401`, `http_403`, `http_404` | Wrong API key or `BaseURL` | **error**, every time | opens after `BreakerMisconfigurationThreshold` in a row |
 | `http_422` and other 4xx | Request rejected, e.g. the clock is off | error | no effect |
 | `breaker_open` | Skipped while the breaker is open | warn, once per period | |
 | `canceled` | Your context ended first | debug or warn | no effect |
@@ -269,14 +274,28 @@ everything is allowed.
 After `BreakerOpenDuration` one request per process tests the endpoint while the others
 keep failing open. If it succeeds, the breaker closes.
 
+Evaluations, outcome reports and `NetIntel` each have a breaker of their own. An outage of
+`/v1/evaluate` opens the breaker of evaluations even while outcome reports keep succeeding,
+and a 429 on one route does not pause the others. A single 401, 403 or 404 does not open a
+breaker either, so that one stray answer of a proxy cannot switch protection off.
+
 ### Sharing the breaker between processes
 
 State in process memory is right for a long-lived service. For many short-lived processes,
 implement `BreakerStore` on Redis or Valkey, here with
-[go-redis](https://github.com/redis/go-redis):
+[go-redis](https://github.com/redis/go-redis) v9:
 
 <details>
 <summary>RedisBreakerStore</summary>
+
+```go
+// ContextTimeoutEnabled makes go-redis honour the 50 ms deadline of each operation.
+store := RedisBreakerStore{Client: redis.NewClient(&redis.Options{
+	Addr:                  "redis.example.com:6379",
+	ContextTimeoutEnabled: true,
+})}
+client, err := argus.New(cfg, argus.WithBreakerStore(store))
+```
 
 ```go
 type RedisBreakerStore struct{ Client *redis.Client }
@@ -294,22 +313,30 @@ func (s RedisBreakerStore) Load(ctx context.Context, key string) (argus.BreakerS
 	return state, nil
 }
 
+// The time to live only ever grows: a failure must not cut short an open period
+// that is stored under the same key.
+var addFailureScript = redis.NewScript(`
+local failures = redis.call('HINCRBY', KEYS[1], 'failures', 1)
+if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[1]) then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return failures`)
+
 func (s RedisBreakerStore) AddFailure(ctx context.Context, key string, ttl time.Duration) (int, error) {
-	pipe := s.Client.TxPipeline()
-	failures := pipe.HIncrBy(ctx, key, "failures", 1)
-	pipe.PExpire(ctx, key, ttl)
-	_, err := pipe.Exec(ctx)
-	return int(failures.Val()), err
+	return addFailureScript.Run(ctx, s.Client, []string{key}, ttl.Milliseconds()).Int()
 }
 
 func (s RedisBreakerStore) ClearFailures(ctx context.Context, key string) error {
 	return s.Client.HDel(ctx, key, "failures").Err()
 }
 
-// A longer open period that is already stored wins.
+// A longer open period that is already stored wins, and so does a longer time to live.
 var openScript = redis.NewScript(`
+redis.call('HSET', KEYS[1], 'failures', ARGV[1])
 if tonumber(redis.call('HGET', KEYS[1], 'open_until') or 0) < tonumber(ARGV[2]) then
-  redis.call('HSET', KEYS[1], 'failures', ARGV[1], 'open_until', ARGV[2])
+  redis.call('HSET', KEYS[1], 'open_until', ARGV[2])
+end
+if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[3]) then
   redis.call('PEXPIRE', KEYS[1], ARGV[3])
 end
 return 1`)
@@ -322,8 +349,11 @@ func (s RedisBreakerStore) Open(ctx context.Context, key string, state argus.Bre
 
 </details>
 
-Each store operation may take 50 ms at most. A store that is down never stops an
-evaluation.
+A call waits for a store operation at most 50 ms, and at most a quarter of its own
+timeout, which the wait counts against. An operation that takes longer, even one that
+ignores its context, is abandoned. A store that fails or hangs is left alone for five
+seconds, during which every process relies on the breaker it always keeps in its own
+memory, so a store that is down costs the sharing, never an evaluation.
 
 ## Privacy and hashing
 
@@ -331,7 +361,7 @@ Phone numbers, account ids and device ids never leave your process. What Argus r
 
 | You pass | Argus receives |
 |---|---|
-| `Phone` | `phone_hash`, the first `PhonePrefixDigits` digits, the country |
+| `Phone` | `phone_hash`, the first `PhonePrefixDigits` digits but never the last four, the country |
 | `AccountID` | `account_hash` |
 | `DeviceID` | `device_hash` |
 | `IP`, `Channel`, `JA4`, `Attestation` | as given, after validation |
@@ -365,7 +395,7 @@ time. Every service that reports to the same Argus application needs the same se
 
 **Logs** contain no secret, phone number, account id, device id, end-user IP address or
 response body. Printing, logging or JSON-encoding a `Config` shows `***REDACTED***` in place of both
-secrets.
+secrets, and doing so with an `EvaluateInput` masks the IP address and the identifiers.
 
 ## Phone numbers
 
@@ -376,17 +406,28 @@ The built-in normalizer turns what people type into E.164:
 | `+1 (202) 555-0100` | any | `+12025550100` |
 | `0012025550100` | any | `+12025550100` |
 | `0812 0000 0000` | `ID` | `+6281200000000` |
+| `62 812 0000 0000` | `ID` | `+6281200000000` |
 | `8 900 000-00-00` | `RU` | `+79000000000` |
+| `900 000-00-00` | `RU` | `+79000000000` |
+| `(202) 555-0100` | `US` | `+12025550100` |
+| `812 0000 0000` | `ID` | not read |
+| `12025550100` | none | `+12025550100` |
 
 It also reads Arabic, Persian, Devanagari, Bengali, Thai, Lao, Myanmar, Khmer and
 full-width digits. `PhoneCountryISO` on the input overrides `DefaultCountryISO` for one
 call.
 
-It knows trunk prefixes, not numbering plans. A national number written **without** its
-trunk prefix or country code, such as a ten-digit US number, is read as an international
-one. If your users type such numbers, add the country code yourself or plug in a phone
-number library with `WithPhoneNormalizer`. A number that cannot be read costs only the
-phone signals, not the evaluation.
+It knows trunk prefixes and calling codes, not numbering plans. With a country, digits
+without `+` or `00` are read with its trunk prefix, then as an international number that
+starts with its calling code, then, only for a country whose national numbers all have one
+length (the NANP, Russia, Kazakhstan, India and a few others), as a national number without
+trunk prefix. Anything else is refused: digits typed for one country are never read as a
+number of another. Without a country such digits are read as an international number.
+
+**Pass the exact E.164 number you hand to your SMS gateway** whenever you have it, or plug
+in a phone number library with `WithPhoneNormalizer`. A number that cannot be read costs
+only the phone signals, not the evaluation, and is reported at warning level, at most once
+every ten seconds.
 
 ## argus-doctor
 

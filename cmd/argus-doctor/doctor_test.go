@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -234,5 +235,62 @@ func TestPercentile(t *testing.T) {
 	}
 	if percentile(nil, 95) != 0 {
 		t.Error("no samples")
+	}
+}
+
+// TestServerTextIsMadeHarmless: an organization name comes from the server and must
+// not be able to rewrite the operator's terminal.
+func TestServerTextIsMadeHarmless(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+testKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ip":"8.8.8.8","network":{"asn":64500,"organization":"Example\u001b]0;owned\u0007 Networks\u202e\nNext"},"degraded_signals":[]}`)
+	}))
+	defer server.Close()
+	_, out, _ := doctorOutput(t, environment("ARGUS_API_KEY", testKey), "--base-url", server.URL, "--samples", "3")
+	if !strings.Contains(out, "(AS64500 Example]0;owned Networks Next)") {
+		t.Errorf("the organization is not shown safely:\n%q", out)
+	}
+	for _, unsafe := range []string{"\u001b", "\u0007", "\u202e"} {
+		if strings.Contains(out, unsafe) {
+			t.Errorf("%q reached the terminal:\n%q", unsafe, out)
+		}
+	}
+}
+
+func TestRedact(t *testing.T) {
+	d := doctor{apiKey: " " + testKey + " ", hmacSecret: "s3cret-s3cret"}
+	err := errors.New("dial tcp: Bearer abc " + testKey + " s3cret-s3cret +12025550100\x1b[2J\r\nend")
+	got := d.redact(err)
+	for _, leaked := range []string{testKey, "s3cret", "abc", "12025550100", "\x1b", "\n"} {
+		if strings.Contains(got, leaked) {
+			t.Errorf("%q leaked in %q", leaked, got)
+		}
+	}
+	if !strings.HasPrefix(got, "dial tcp: Bearer "+argus.Redacted) || !strings.HasSuffix(got, "end") {
+		t.Errorf("redact = %q", got)
+	}
+	if got := d.redact(errors.New(strings.Repeat("x", 1000))); len(got) > 303 {
+		t.Errorf("redact returned %d bytes", len(got))
+	}
+	if got := d.redact(nil); got != "no error" {
+		t.Errorf("redact(nil) = %q", got)
+	}
+}
+
+func TestCheckClockPicksTheFastestSample(t *testing.T) {
+	now := time.Now()
+	// Durations whose difference does not fit in 32 bits.
+	samples := []sample{
+		{started: now, total: 10 * time.Second, serverTime: now.Add(-time.Hour)},
+		{started: now, total: 10 * time.Millisecond, serverTime: now.Truncate(time.Second)},
+		{started: now, total: 5 * time.Second, serverTime: now.Add(-time.Hour)},
+	}
+	var r report
+	checkClock(&r, samples)
+	if len(r.Checks) != 1 || r.Checks[0].Status != statusOK {
+		t.Errorf("checks = %+v", r.Checks)
 	}
 }

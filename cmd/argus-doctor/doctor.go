@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -11,11 +12,14 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/panoptid/argus-go"
 	"github.com/panoptid/argus-go/internal/transport"
@@ -191,11 +195,11 @@ func (d *doctor) checkNetwork(ctx context.Context, r *report, client *argus.Clie
 	}
 	answered, sent := len(cold)+len(warm), 2*d.samples
 	if len(cold) == 0 || len(warm) == 0 {
-		r.add("network", statusFail, "No usable answer from %s: %v", r.BaseURL, lastErr)
+		r.add("network", statusFail, "No usable answer from %s: %s", r.BaseURL, d.redact(lastErr))
 		return
 	}
 	if answered < sent {
-		r.add("network", statusWarn, "%d of %d requests were answered; last error: %v", answered, sent, lastErr)
+		r.add("network", statusWarn, "%d of %d requests were answered; last error: %s", answered, sent, d.redact(lastErr))
 	} else {
 		r.add("network", statusOK, "%d of %d requests were answered over %s.", answered, sent, warm[0].protocol)
 	}
@@ -231,7 +235,7 @@ func (d *doctor) checkAPIKey(ctx context.Context, r *report, client *argus.Clien
 		}
 		details := ""
 		if intel.Network != nil {
-			details = fmt.Sprintf(" (AS%d %s)", intel.Network.ASN, intel.Network.Organization)
+			details = fmt.Sprintf(" (AS%d %s)", intel.Network.ASN, printable(intel.Network.Organization, 80))
 		}
 		r.add("api-key", statusOK, "API key accepted; %s answered%s.", probePath, details)
 	case failure.StatusCode == http.StatusNotFound:
@@ -245,13 +249,55 @@ func (d *doctor) checkAPIKey(ctx context.Context, r *report, client *argus.Clien
 	case failure.StatusCode == http.StatusTooManyRequests:
 		r.add("api-key", statusWarn, "Rate limited: key not verified. Try again with fewer --samples.")
 	default:
-		r.add("api-key", statusFail, "Key not verified: %v", failure)
+		r.add("api-key", statusFail, "Key not verified: %s", d.redact(failure))
 	}
+}
+
+var (
+	bearerPattern     = regexp.MustCompile(`(?i)bearer\s+\S+`)
+	longDigitsPattern = regexp.MustCompile(`\+?[0-9]{8,}`)
+)
+
+// redact makes the text of an error fit for a report that may be shared: the
+// credentials, bearer tokens and long digit runs are masked and the text is made
+// printable.
+func (d *doctor) redact(err error) string {
+	if err == nil {
+		return "no error"
+	}
+	text := err.Error()
+	for _, secret := range []string{strings.TrimSpace(d.apiKey), d.apiKey, d.hmacSecret} {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, argus.Redacted)
+		}
+	}
+	text = bearerPattern.ReplaceAllString(text, "Bearer "+argus.Redacted)
+	text = longDigitsPattern.ReplaceAllString(text, argus.Redacted)
+	return printable(text, 300)
+}
+
+// printable removes control and formatting characters, which could rewrite the
+// terminal or reorder the text, from text sent by a server, and bounds its length
+// to limit bytes.
+func printable(text string, limit int) string {
+	text = strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return ' '
+		case r == utf8.RuneError, unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(text, ""))
+	if len(text) > limit {
+		text = strings.ToValidUTF8(text[:limit], "") + "..."
+	}
+	return text
 }
 
 func checkClock(r *report, samples []sample) {
 	// The fastest exchange bounds the error of the estimate best.
-	best := slices.MinFunc(samples, func(a, b sample) int { return int(a.total - b.total) })
+	best := slices.MinFunc(samples, func(a, b sample) int { return cmp.Compare(a.total, b.total) })
 	if best.serverTime.IsZero() {
 		r.add("clock", statusWarn, "The server sent no Date header: clock skew not checked.")
 		return

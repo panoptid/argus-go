@@ -17,7 +17,9 @@ import (
 // allowlist on purpose: naming the forbidden values here would publish them.
 func TestRepositoryHygiene(t *testing.T) {
 	var (
-		ipv4        = regexp.MustCompile(`\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b`)
+		ipv4 = regexp.MustCompile(`\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b`)
+		// ipv6 finds candidates, including IPv4-mapped ones; netip decides.
+		ipv6        = regexp.MustCompile(`(?i)[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){1,6}:(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f]{0,4})`)
 		link        = regexp.MustCompile(`\b(?:https?|ftp)://[^\s"'<>)\x60\\]+`)
 		homePath    = regexp.MustCompile(`(?:^|[\s"'=(\x60])/(?:root|home|Users)/`)
 		privateKey  = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE`)
@@ -28,6 +30,11 @@ func TestRepositoryHygiene(t *testing.T) {
 			netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737
 			netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737
 			netip.MustParsePrefix("8.8.8.8/32"),      // public resolver probed by argus-doctor
+		}
+		documentaryV6 = []netip.Prefix{
+			netip.MustParsePrefix("::/127"),        // unspecified and loopback
+			netip.MustParsePrefix("fe80::/10"),     // link-local
+			netip.MustParsePrefix("2001:db8::/32"), // RFC 3849
 		}
 		hosts = []string{
 			"api.panoptid.online", "panoptid.online", "github.com", "pkg.go.dev", "go.dev", "img.shields.io",
@@ -41,7 +48,9 @@ func TestRepositoryHygiene(t *testing.T) {
 			return err
 		}
 		if entry.IsDir() {
-			if slices.Contains([]string{".git", ".idea", ".vscode", ".obsidian", "bin"}, entry.Name()) {
+			// Hidden directories are local tool state, except the workflows.
+			name := entry.Name()
+			if name == "bin" || (strings.HasPrefix(name, ".") && name != "." && name != ".github") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -60,6 +69,20 @@ func TestRepositoryHygiene(t *testing.T) {
 			addr, err := netip.ParseAddr(match)
 			if err == nil && !slices.ContainsFunc(documentary, func(p netip.Prefix) bool { return p.Contains(addr) }) {
 				t.Errorf("%s contains the address %s; use an RFC 5737 one", path, match)
+			}
+		}
+		for _, match := range ipv6.FindAllString(text, -1) {
+			addr, err := netip.ParseAddr(match)
+			if err != nil || !addr.Is6() {
+				continue // a time of day, a label or an IPv4 address
+			}
+			addr = addr.WithZone("")
+			allowed := documentaryV6
+			if addr.Is4In6() {
+				addr, allowed = addr.Unmap(), documentary
+			}
+			if !slices.ContainsFunc(allowed, func(p netip.Prefix) bool { return p.Contains(addr) }) {
+				t.Errorf("%s contains the address %s; use an RFC 3849 or RFC 5737 one", path, match)
 			}
 		}
 		for _, match := range link.FindAllString(text, -1) {

@@ -28,7 +28,10 @@ func TestNewAppliesDefaults(t *testing.T) {
 		NetIntelTimeout:         time.Second,
 		BreakerFailureThreshold: 5,
 		BreakerOpenDuration:     15 * time.Second,
-		MaxAsyncOutcomes:        256,
+
+		BreakerMisconfigurationThreshold: 2,
+		BreakerMaxRetryAfter:             30 * time.Second,
+		MaxAsyncOutcomes:                 256,
 	}
 	if got := c.Config(); got != want {
 		t.Errorf("Config() = %v\nwant       %v", got, want)
@@ -55,6 +58,9 @@ func TestNewClamps(t *testing.T) {
 		{"prefix ceiling", Config{PhonePrefixDigits: 15}, func(c Config) any { return c.PhonePrefixDigits }, 7},
 		{"breaker floor", Config{BreakerOpenDuration: 1}, func(c Config) any { return c.BreakerOpenDuration }, time.Second},
 		{"breaker ceiling", Config{BreakerOpenDuration: 48 * time.Hour}, func(c Config) any { return c.BreakerOpenDuration }, time.Hour},
+		{"misconfiguration ceiling", Config{BreakerMisconfigurationThreshold: 5000}, func(c Config) any { return c.BreakerMisconfigurationThreshold }, 1000},
+		{"retry-after floor", Config{BreakerMaxRetryAfter: time.Millisecond}, func(c Config) any { return c.BreakerMaxRetryAfter }, time.Second},
+		{"retry-after ceiling", Config{BreakerMaxRetryAfter: time.Hour}, func(c Config) any { return c.BreakerMaxRetryAfter }, 5 * time.Minute},
 		{"country is canonical", Config{DefaultCountryISO: " id "}, func(c Config) any { return c.DefaultCountryISO }, "ID"},
 		{"trailing slash", Config{BaseURL: " https://API.panoptid.online/ "}, func(c Config) any { return c.BaseURL }, "https://api.panoptid.online"},
 		{"path is kept", Config{BaseURL: "https://argus.example.com:8443/geoip/"}, func(c Config) any { return c.BaseURL }, "https://argus.example.com:8443/geoip"},

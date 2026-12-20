@@ -5,6 +5,63 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Evaluations, outcome reports and `NetIntel` each have a circuit breaker of their own.
+  A success on one route no longer clears the failures of another, so an outage of
+  `/v1/evaluate` opens its breaker even while outcome reports keep succeeding. Breaker
+  store keys gain a route suffix (`:evaluate`, `:events`, `:netintel`); the old keys
+  simply expire.
+- A 401, 403 or 404 response no longer opens the breaker at once: it takes
+  `Config.BreakerMisconfigurationThreshold` consecutive ones (default 2). Each of them is
+  still logged at error level.
+- A 429 response keeps the breaker open for at most `Config.BreakerMaxRetryAfter`
+  (default 30 s, at most 5 min) instead of up to 5 minutes.
+- `DefaultPhoneNormalizer` no longer guesses a foreign calling code for digits typed
+  without `+` or `00` when a default country is known. They are read with the country's
+  trunk prefix, as an international number that starts with its calling code, or, for a
+  country whose national numbers all have one length (NANP, Russia, Kazakhstan, India
+  and a few others), as a national number without trunk prefix; otherwise they are
+  refused. `(202) 555-0100` with `US` is now `+12025550100` instead of the Egyptian
+  `+2025550100`, `916 123 45 67` with `RU` is `+79161234567` instead of an Indian number.
+  Only digits that used to be read as a number of a country other than the default one
+  are affected.
+- `phone_prefix` never includes the last four digits of a number: a seven-digit number
+  such as `+6831234` sends at most `+683`. When fewer than two digits would be left, no
+  prefix is sent.
+- An `EvaluateInput` masks its IP address when printed or logged, and its IP address and
+  identifiers when encoded as JSON.
+
+### Added
+
+- `Client.DroppedOutcomes` counts the reports given to `RecordOutcomeAsync` that never
+  reached Argus. Lost reports are logged at warning level, at most once every ten seconds.
+- `RecordOutcomeAsync` sends a report a second time after a transport error while the
+  circuit breaker is closed.
+- `Config.BreakerMisconfigurationThreshold` and `Config.BreakerMaxRetryAfter`.
+
+### Fixed
+
+- A custom `BreakerStore` can no longer make a call outlast its timeout or the caller's
+  deadline. Its operations run in a goroutine of their own, a call waits for them at most
+  50 ms and at most a quarter of its timeout, and the wait counts against the timeout.
+  A store that fails or hangs is skipped for five seconds, and every process always keeps
+  its own breaker in memory, so the breaker keeps working without the store.
+- The Redis example in the README honours context deadlines (`ContextTimeoutEnabled`) and
+  never shortens the time to live of an open period in `AddFailure`.
+- Idle connections are flushed only after a pooled connection swallowed a request within
+  the SDK's own timeout, not when the caller's deadline was short, and at most once every
+  five seconds while pooled connections keep answering.
+- `Shutdown(nil)` waits without a limit instead of panicking. A `Clock` that panics no
+  longer breaks `RecordOutcomeAsync`; the system time stands in.
+- A phone number that cannot be normalized is reported at warning level, rate-limited,
+  instead of at debug level.
+- `argus-doctor` removes control and formatting characters from the organization name
+  sent by the server, masks credentials in the transport errors it prints and compares
+  latencies without integer truncation on 32-bit platforms.
+
 ## [1.0.0] - 2026-12-20
 
 First public release of `github.com/panoptid/argus-go`.
@@ -42,4 +99,5 @@ First public release of `github.com/panoptid/argus-go`.
 - IP addresses are validated before they are placed in a URL. Unsafe or over-long
   `Idempotency-Key` and `event_id` values are replaced by their SHA-256.
 
+[Unreleased]: https://github.com/panoptid/argus-go/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/panoptid/argus-go/releases/tag/v1.0.0

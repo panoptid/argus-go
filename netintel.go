@@ -48,7 +48,8 @@ type NetIntelNetType struct {
 // NetIntel returns IP intelligence from GET /v1/netintel/{ip}. Private addresses are
 // answered, with "private_ip" in DegradedSignals.
 //
-// The call shares the circuit breaker with evaluations. Any error is an *[Error].
+// The route has a circuit breaker of its own, separate from those of evaluations
+// and outcome reports. Any error is an *[Error].
 func (c *Client) NetIntel(ctx context.Context, ip string) (_ *NetIntel, err error) {
 	const op = "netintel"
 	if c.disabled() {
@@ -172,6 +173,9 @@ func (c *Client) Lookup(ctx context.Context, ip string, opts ...LookupOption) (_
 	addr, ok := parseIP(ip)
 	if !ok {
 		return nil, newError(op, ReasonInvalidIP, ErrInvalidIP)
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	path := "/lookup/" + addr
 	query := url.Values{}

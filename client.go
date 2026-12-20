@@ -22,7 +22,12 @@ import (
 	"github.com/panoptid/argus-go/internal/transport"
 )
 
-const maxResponseBytes = 1 << 20
+const (
+	maxResponseBytes = 1 << 20
+	// staleFlushInterval is the shortest time between two flushes of the idle
+	// connections of the pool while pooled connections keep answering.
+	staleFlushInterval = 5 * time.Second
+)
 
 // Client talks to one Argus endpoint. Build it with [New], share one instance
 // across the process and call [Client.Shutdown] before exiting. It is safe for
@@ -34,8 +39,8 @@ type Client struct {
 	normalizer PhoneNormalizer
 	clock      Clock
 	log        *logger
-	breaker    *breaker
-	hasher     *EntityHasher // nil only when disabled without a secret
+	breakers   map[string]*breaker // by route: call.op names it
+	hasher     *EntityHasher       // nil only when disabled without a secret
 	// authorize captures the API key in a closure, out of reach of debug printers.
 	authorize func(http.Header)
 
@@ -45,11 +50,18 @@ type Client struct {
 	// staleConns asks the next request to retire idle connections, after a pooled
 	// connection swallowed a request.
 	staleConns atomic.Bool
+	// lastFlush is when idle connections were last retired, and pooledAnswer when a
+	// pooled connection last answered, in Unix nanoseconds.
+	lastFlush, pooledAnswer atomic.Int64
 
 	asyncSlots chan struct{}
 	asyncMu    sync.Mutex // guards asyncDone and asyncGroup.Add
 	asyncDone  bool
 	asyncGroup sync.WaitGroup
+
+	droppedOutcomes atomic.Int64
+	dropLog         rateLimit
+	phoneLog        rateLimit
 }
 
 // New returns a client for cfg. It makes no network call. The only errors are
@@ -65,32 +77,30 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 			opt(&o)
 		}
 	}
-	if o.clock == nil {
-		o.clock = systemClock{}
-	}
 	if o.logger == nil {
 		o.logger = slog.Default()
 	}
 	if o.phoneNormalizer == nil {
 		o.phoneNormalizer = DefaultPhoneNormalizer{}
 	}
-	if o.breakerStore == nil {
-		o.breakerStore = newMemoryBreakerStore(o.clock)
-	}
 
 	c := &Client{
 		normalizer: o.phoneNormalizer,
-		clock:      o.clock,
 		log:        &logger{slog: o.logger, redact: newRedactor(cfg.APIKey, cfg.HMACSecret)},
 		asyncSlots: make(chan struct{}, cfg.MaxAsyncOutcomes),
 	}
-	c.breaker = &breaker{
-		store:     o.breakerStore,
-		key:       breakerKey(cfg.BaseURL, cfg.APIKey),
-		threshold: cfg.BreakerFailureThreshold,
-		openFor:   cfg.BreakerOpenDuration,
-		clock:     o.clock,
-		log:       c.log,
+	c.clock = systemClock{}
+	if o.clock != nil {
+		c.clock = &safeClock{clock: o.clock, log: c.log}
+	}
+	local := newMemoryBreakerStore(c.clock)
+	var shared *sharedBreakerStore
+	if o.breakerStore != nil {
+		shared = &sharedBreakerStore{store: o.breakerStore, clock: c.clock, log: c.log}
+	}
+	c.breakers = make(map[string]*breaker, 3)
+	for _, route := range []string{routeEvaluate, routeEvents, routeNetIntel} {
+		c.breakers[route] = newBreaker(route, cfg, local, shared, c.clock, c.log)
 	}
 	if cfg.HMACSecret != "" {
 		if c.hasher, err = NewEntityHasher(cfg.HMACSecret, cfg.HMACKeyVersion); err != nil && !cfg.Disabled {
@@ -148,10 +158,13 @@ func (c *Client) NormalizePhone(raw, countryISO string) (e164 string, ok bool) {
 
 // Shutdown stops accepting asynchronous outcomes, waits until those in flight are
 // delivered or ctx is done, and closes idle connections. Call it once while the
-// process is stopping.
+// process is stopping. A nil ctx waits without a limit.
 func (c *Client) Shutdown(ctx context.Context) error {
 	if c == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	c.asyncMu.Lock()
 	c.asyncDone = true
@@ -189,10 +202,18 @@ type call struct {
 	valid   func() bool
 }
 
-// guarded performs an authenticated call under the circuit breaker, updates the
-// breaker and logs any failure.
-func (c *Client) guarded(ctx context.Context, r call) *Error {
-	permit, ok := c.breaker.admit(ctx)
+// guarded performs an authenticated call under the circuit breaker of its route,
+// updates the breaker and logs any failure. The whole call, breaker store included,
+// takes at most r.timeout.
+func (c *Client) guarded(parent context.Context, r call) *Error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(parent, r.timeout)
+	defer cancel()
+
+	permit, ok := c.breakers[r.op].admit(ctx, min(breakerStoreTimeout, r.timeout/4))
 	if !ok {
 		return newError(r.op, ReasonBreakerOpen, ErrBreakerOpen)
 	}
@@ -202,7 +223,8 @@ func (c *Client) guarded(ctx context.Context, r call) *Error {
 		r.header = make(http.Header, 5)
 	}
 	c.authorize(r.header)
-	failure, retryAfter := c.exchange(ctx, r)
+	r.timeout = max(r.timeout-time.Since(started), 0) // what the breaker store left
+	failure, retryAfter := c.exchange(parent, r)
 	if failure == nil {
 		permit.succeeded(ctx)
 		return nil
@@ -229,13 +251,16 @@ func (c *Client) guarded(ctx context.Context, r call) *Error {
 		c.log.log(ctx, level, "argus: call ended by the caller's context, failing open", attrs...)
 
 	case status == http.StatusUnauthorized, status == http.StatusForbidden, status == http.StatusNotFound:
-		permit.open(ctx, c.cfg.BreakerOpenDuration)
-		attrs = append(attrs, slog.Duration("open_for", c.cfg.BreakerOpenDuration))
+		// Every occurrence is an error record; only repeated ones open the
+		// breaker, so that a single stray answer cannot switch protection off.
+		if permit.rejected(ctx) {
+			attrs = append(attrs, slog.Duration("open_for", c.cfg.BreakerOpenDuration))
+		}
 		c.log.log(ctx, slog.LevelError,
 			"argus: MISCONFIGURATION, Argus rejected the API key or the BaseURL is wrong; every call fails open until this is fixed", attrs...)
 
 	case status == http.StatusTooManyRequests:
-		permit.open(ctx, retryAfter)
+		permit.open(ctx, retryAfter, 0)
 		attrs = append(attrs, slog.Duration("open_for", retryAfter))
 		c.log.log(ctx, slog.LevelWarn, "argus: rate limited, failing open", attrs...)
 
@@ -263,7 +288,7 @@ func (c *Client) exchange(parent context.Context, r call) (failure *Error, retry
 	defer cancel()
 
 	started := time.Now()
-	status, header, body, err := c.roundTrip(ctx, r)
+	status, header, body, err := c.roundTrip(parent, ctx, r)
 	if err != nil {
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
@@ -288,7 +313,7 @@ func (c *Client) exchange(parent context.Context, r call) (failure *Error, retry
 	failure = &Error{Op: r.op, Reason: Reason("http_" + strconv.Itoa(status)), StatusCode: status}
 	if status == http.StatusTooManyRequests {
 		failure.Reason = ReasonRateLimited
-		retryAfter = parseRetryAfter(header.Get("Retry-After"), c.clock.Now())
+		retryAfter = parseRetryAfter(header.Get("Retry-After"), c.clock.Now(), c.cfg.BreakerMaxRetryAfter)
 	}
 	var problem Problem
 	if json.Unmarshal(body, &problem) == nil && problem.Title != "" {
@@ -300,9 +325,10 @@ func (c *Client) exchange(parent context.Context, r call) (failure *Error, retry
 	return failure, retryAfter
 }
 
-// roundTrip sends r and reads the whole response.
-func (c *Client) roundTrip(ctx context.Context, r call) (int, http.Header, []byte, error) {
+// roundTrip sends r within ctx, a child of parent, and reads the whole response.
+func (c *Client) roundTrip(parent, ctx context.Context, r call) (int, http.Header, []byte, error) {
 	if c.ownsTransport && c.staleConns.CompareAndSwap(true, false) {
+		c.lastFlush.Store(time.Now().UnixNano())
 		c.http.CloseIdleConnections()
 	}
 
@@ -332,10 +358,27 @@ func (c *Client) roundTrip(ctx context.Context, r call) (int, http.Header, []byt
 	}
 
 	status, header, body, err := c.receive(req)
-	if reused.Load() && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		c.staleConns.Store(true)
+	if reused.Load() {
+		switch {
+		case err == nil:
+			c.pooledAnswer.Store(time.Now().UnixNano())
+		// A pooled connection that swallowed a request within the SDK's own
+		// timeout may be dead. When the caller's context ended first, that proves
+		// nothing.
+		case errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil && c.mayFlush():
+			c.staleConns.Store(true)
+		}
 	}
 	return status, header, body, err
+}
+
+// mayFlush limits flushes to one per staleFlushInterval while pooled connections
+// keep answering, so that a slow endpoint does not make every call start a new
+// connection. Without an answer since the last flush, the dead connection may
+// still be in the pool: it was busy when the pool was flushed.
+func (c *Client) mayFlush() bool {
+	last := c.lastFlush.Load()
+	return time.Since(time.Unix(0, last)) >= staleFlushInterval || c.pooledAnswer.Load() < last
 }
 
 func (c *Client) receive(req *http.Request) (int, http.Header, []byte, error) {
@@ -366,8 +409,8 @@ func callerGaveUp(parent context.Context, elapsed, timeout time.Duration) bool {
 	}
 }
 
-// parseRetryAfter reads delta seconds or an HTTP date, bounded to 1s..5min.
-func parseRetryAfter(value string, now time.Time) time.Duration {
+// parseRetryAfter reads delta seconds or an HTTP date, bounded to 1s..limit.
+func parseRetryAfter(value string, now time.Time, limit time.Duration) time.Duration {
 	value = strings.TrimSpace(value)
 	var d time.Duration
 	if seconds, err := strconv.ParseUint(value, 10, 31); err == nil {
@@ -375,7 +418,7 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 	} else if at, err := http.ParseTime(value); err == nil {
 		d = at.Sub(now)
 	}
-	return min(max(d, time.Second), maxRetryAfter)
+	return min(max(d, time.Second), limit)
 }
 
 // parseIP parses a textual address for the wire: canonical form, no zone, with

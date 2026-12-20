@@ -22,7 +22,11 @@ const (
 	DefaultNetIntelTimeout         = 1000 * time.Millisecond
 	DefaultBreakerFailureThreshold = 5
 	DefaultBreakerOpenDuration     = 15 * time.Second
-	DefaultMaxAsyncOutcomes        = 256
+	// DefaultBreakerMisconfigurationThreshold is the number of consecutive 401,
+	// 403 or 404 responses that opens the circuit breaker.
+	DefaultBreakerMisconfigurationThreshold = 2
+	DefaultBreakerMaxRetryAfter             = 30 * time.Second
+	DefaultMaxAsyncOutcomes                 = 256
 )
 
 // Bounds that [New] clamps timeouts to. A timeout is never "wait forever".
@@ -65,7 +69,8 @@ type Config struct {
 	DefaultCountryISO string
 
 	// PhonePrefixDigits is how many leading digits of a phone number are sent in
-	// clear as phone_prefix, clamped to 2..7. Default: 5.
+	// clear as phone_prefix, clamped to 2..7. The last four digits of a number are
+	// never sent, so a short number gets a shorter prefix. Default: 5.
 	PhonePrefixDigits int
 
 	// ConnectTimeout bounds DNS, TCP and TLS set-up of a new connection. It never
@@ -84,12 +89,22 @@ type Config struct {
 	NetIntelTimeout time.Duration
 
 	// BreakerFailureThreshold is the number of consecutive transport errors or
-	// 5xx responses that opens the circuit breaker. Default: 5.
+	// 5xx responses that opens the circuit breaker of a route. Evaluations,
+	// outcome reports and NetIntel each have their own. Default: 5.
 	BreakerFailureThreshold int
 
 	// BreakerOpenDuration is how long the breaker stays open before it lets a
 	// probe through. Default: 15s.
 	BreakerOpenDuration time.Duration
+
+	// BreakerMisconfigurationThreshold is the number of consecutive 401, 403 or
+	// 404 responses that opens the breaker for BreakerOpenDuration. Each of them
+	// is logged at error level. Default: 2.
+	BreakerMisconfigurationThreshold int
+
+	// BreakerMaxRetryAfter caps how long a 429 response keeps the breaker open,
+	// whatever its Retry-After header asks for. Clamped to 1s..5m. Default: 30s.
+	BreakerMaxRetryAfter time.Duration
 
 	// IdempotencyKeyPrefix is prepended to every Idempotency-Key, to keep several
 	// applications that share an API key apart. Up to 64 characters of
@@ -121,6 +136,8 @@ func (c Config) normalized() (Config, error) {
 	c.NetIntelTimeout = clampTimeout(c.NetIntelTimeout, DefaultNetIntelTimeout)
 	c.BreakerFailureThreshold = min(orDefault(c.BreakerFailureThreshold, DefaultBreakerFailureThreshold), 1000)
 	c.BreakerOpenDuration = min(max(orDefault(c.BreakerOpenDuration, DefaultBreakerOpenDuration), time.Second), time.Hour)
+	c.BreakerMisconfigurationThreshold = min(orDefault(c.BreakerMisconfigurationThreshold, DefaultBreakerMisconfigurationThreshold), 1000)
+	c.BreakerMaxRetryAfter = min(max(orDefault(c.BreakerMaxRetryAfter, DefaultBreakerMaxRetryAfter), time.Second), maxRetryAfter)
 	c.MaxAsyncOutcomes = min(orDefault(c.MaxAsyncOutcomes, DefaultMaxAsyncOutcomes), 100_000)
 	if c.BaseURL == "" {
 		c.BaseURL = DefaultBaseURL

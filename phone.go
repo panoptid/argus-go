@@ -2,6 +2,7 @@ package argus
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -10,6 +11,9 @@ const (
 	// maxPhonePrefixDigits is a hard privacy limit: Argus rejects a phone_prefix
 	// of eight or more digits as personal data (422 pii_rejected).
 	maxPhonePrefixDigits = 7
+	// hiddenPhoneDigits is how many trailing digits of a number never go out in
+	// phone_prefix, however short the number is.
+	hiddenPhoneDigits = 4
 )
 
 // PhoneNormalizer turns user input into a strict E.164 phone number.
@@ -27,11 +31,24 @@ type PhoneNormalizer interface {
 //   - digits of Arabic, Persian, Devanagari, Bengali, Thai, Lao, Myanmar, Khmer
 //     and full-width keyboards;
 //   - "+", the "00" international prefix and the "(0)" trunk marker;
-//   - national formats, for a default country with a simple trunk prefix.
+//   - national formats of the default country.
 //
-// Digits without "+" that match no national rule are read as an international
-// number. For complete numbering-plan validation implement [PhoneNormalizer] on
-// top of a phone number library.
+// Digits without "+" or "00" are read in this order:
+//
+//  1. with the national trunk prefix of the default country, such as 0 in
+//     Indonesia or 8 in Russia, which is replaced by its calling code;
+//  2. as an international number of the default country, when they start with
+//     its calling code and the rest has the length of its national numbers;
+//  3. as a national number without trunk prefix, for a country whose national
+//     numbers all have the same length, such as ten digits in the NANP, Russia,
+//     Kazakhstan and India;
+//  4. as an international number, only when no default country is known.
+//
+// Otherwise the number is refused. The normalizer never guesses that digits typed
+// for one country belong to another: (202) 555-0100 typed in the United States is
+// +12025550100 and never +2025550100, a number of Egypt. For complete
+// numbering-plan validation implement [PhoneNormalizer] on top of a phone number
+// library.
 type DefaultPhoneNormalizer struct{}
 
 var _ PhoneNormalizer = DefaultPhoneNormalizer{}
@@ -63,8 +80,8 @@ func (DefaultPhoneNormalizer) NormalizePhone(raw, defaultCountryISO string) (str
 		candidate = digits
 	} else if rest, ok := strings.CutPrefix(digits, "00"); ok {
 		candidate = "+" + rest
-	} else if e164, ok := applyTrunkRule(digits, defaultCountryISO); ok {
-		candidate = e164
+	} else if iso, known := parseCountryISO(defaultCountryISO); known {
+		candidate = nationalNumber(digits, iso)
 	} else {
 		candidate = "+" + digits
 	}
@@ -73,6 +90,69 @@ func (DefaultPhoneNormalizer) NormalizePhone(raw, defaultCountryISO string) (str
 	}
 	return candidate, true
 }
+
+// nationalNumber reads digits typed for the country iso, or returns "".
+func nationalNumber(digits, iso string) string {
+	if e164, ok := applyTrunkRule(digits, iso); ok {
+		return e164
+	}
+	codes := callingCodes[iso]
+	for _, code := range codes {
+		length := nationalLengths[code]
+		if national, ok := strings.CutPrefix(digits, code); ok && (length == 0 || len(national) == length) {
+			return "+" + digits
+		}
+	}
+	// A national number without trunk prefix, for a country whose numbers all
+	// have the same length. In the NANP it cannot start with 1.
+	for _, code := range codes {
+		length := nationalLengths[code]
+		if length > 0 && len(digits) == length && digits[0] != '0' && (code != "1" || digits[0] != '1') {
+			return "+" + code + digits
+		}
+	}
+	return ""
+}
+
+// nationalLengths holds the number of digits after the calling code for the
+// calling codes whose national numbers, mobile and fixed alike, all have the same
+// length. Other calling codes accept any length allowed by E.164.
+var nationalLengths = map[string]int{
+	"1": 10, "7": 10, "27": 9, "30": 10, "31": 9, "33": 9, "34": 9, "40": 9, "41": 9, "45": 8,
+	"47": 8, "48": 9, "52": 10, "56": 9, "57": 10, "58": 10, "61": 9, "65": 8, "90": 10, "91": 10,
+	"98": 10, "351": 9, "375": 9, "380": 9, "420": 9, "421": 9, "852": 8, "994": 9, "995": 9,
+}
+
+// callingCodes maps a country to its calling codes, derived from the tables of
+// CountryISOFromPhonePrefix so that both always agree.
+var callingCodes = func() map[string][]string {
+	codes := make(map[string][]string, len(e164TwoDigit)+len(e164ThreeDigit)+len(nanpNonUS))
+	add := func(iso, code string) {
+		if !slices.Contains(codes[iso], code) {
+			codes[iso] = append(codes[iso], code)
+		}
+	}
+	for prefix, iso := range e164TwoDigit {
+		if prefix[0] == '7' {
+			prefix = "7" // shared by Russia and Kazakhstan
+		}
+		add(iso, prefix)
+	}
+	for code, iso := range e164ThreeDigit {
+		add(iso, code)
+	}
+	add("US", "1")
+	for _, iso := range nanpNonUS {
+		add(iso, "1")
+	}
+	for _, iso := range ukCrownDependency {
+		add(iso, "44")
+	}
+	for _, list := range codes {
+		slices.Sort(list) // deterministic order for a country with two codes
+	}
+	return codes
+}()
 
 func isE164(s string) bool { return e164Pattern.MatchString(s) }
 
@@ -167,12 +247,19 @@ func asciiDigit(r rune) rune {
 
 // SafePhonePrefix returns "+" and the first digits of an E.164 number, the only
 // part of a phone number that is ever sent to Argus in clear. digits is clamped to
-// 2..7, the range Argus accepts. It returns false when e164 is not strict E.164.
+// 2..7, the range Argus accepts, and to the length of the number less four: the
+// last four digits are never part of the prefix, so +6831234 gives at most +683.
+// It returns false when e164 is not strict E.164 or no prefix of two digits is
+// left.
 func SafePhonePrefix(e164 string, digits int) (string, bool) {
 	if !isE164(e164) {
 		return "", false
 	}
-	prefix := e164[:1+min(clampPrefixDigits(digits), len(e164)-1)]
+	n := min(clampPrefixDigits(digits), len(e164)-1-hiddenPhoneDigits)
+	if n < minPhonePrefixDigits {
+		return "", false
+	}
+	prefix := e164[:1+n]
 	return prefix, phonePrefixPattern.MatchString(prefix)
 }
 

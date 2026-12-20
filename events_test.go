@@ -143,8 +143,8 @@ func TestRecordOutcomeAsync(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Errorf("RecordOutcomeAsync blocked for %s", elapsed)
 	}
-	if f.logs.count(slog.LevelWarn, "dropping one") != 1 {
-		t.Errorf("a dropped outcome must be logged: %s", f.logs)
+	if f.logs.count(slog.LevelWarn, "outcome report lost") != 1 || f.DroppedOutcomes() != 1 {
+		t.Errorf("a dropped outcome must be logged and counted: %d, %s", f.DroppedOutcomes(), f.logs)
 	}
 	cancel()                     // the HTTP handler has returned
 	f.clock.Advance(time.Minute) // and the reports run later
@@ -171,9 +171,130 @@ func TestRecordOutcomeAsync(t *testing.T) {
 	if f.RecordOutcomeAsync(nil, in) {
 		t.Error("outcome accepted after Shutdown")
 	}
+	if n := f.DroppedOutcomes(); n != 3 {
+		t.Errorf("DroppedOutcomes = %d, want 3", n)
+	}
+	if f.RecordOutcomeAsync(context.Background(), OutcomeInput{Type: OutcomeOTPVerify}) || f.DroppedOutcomes() != 3 {
+		t.Error("an outcome without a decision id is not lost: there is nothing to report")
+	}
 	if r := f.RecordOutcome(context.Background(), in); !r.Accepted {
 		t.Errorf("synchronous calls must keep working after Shutdown: %+v", r)
 	}
+	//nolint:staticcheck // deliberately wrong
+	if err := f.Shutdown(nil); err != nil {
+		t.Errorf("Shutdown(nil): %v", err)
+	}
+}
+
+func TestRecordOutcomeAsyncRetriesOnce(t *testing.T) {
+	in := OutcomeInput{DecisionID: testDecisionID, Type: OutcomeOTPVerify}
+	hang := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+	for _, tc := range []struct {
+		name     string
+		handlers []http.HandlerFunc // by request; the last one repeats
+		requests int
+		dropped  int64
+		reason   string
+	}{
+		{"timeout, then delivered", []http.HandlerFunc{hang, reply(202, acceptedBody)}, 2, 0, ""},
+		{"timeout twice", []http.HandlerFunc{hang}, 2, 1, `"reason":"transport_error"`},
+		{"5xx is not retried", []http.HandlerFunc{reply(503, ``)}, 1, 1, `"reason":"http_503"`},
+		{"422 is not retried", []http.HandlerFunc{reply(422, `{"title":"Validation Failed"}`)}, 1, 1, `"reason":"http_422"`},
+		{"not accepted is not lost", []http.HandlerFunc{reply(202, `{"accepted":false}`)}, 1, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int64
+			f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				n := int(requests.Add(1))
+				tc.handlers[min(n, len(tc.handlers))-1](w, r)
+			}, func(c *Config) { c.EventsTimeout = 100 * time.Millisecond })
+			if !f.RecordOutcomeAsync(context.Background(), in) {
+				t.Fatal("not queued")
+			}
+			if err := f.Shutdown(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if n := f.server.count(); n != tc.requests {
+				t.Errorf("%d requests, want %d", n, tc.requests)
+			}
+			if n := f.DroppedOutcomes(); n != tc.dropped {
+				t.Errorf("DroppedOutcomes = %d, want %d", n, tc.dropped)
+			}
+			if tc.reason != "" && f.logs.count(slog.LevelWarn, tc.reason) == 0 {
+				t.Errorf("no record with %s: %s", tc.reason, f.logs)
+			}
+		})
+	}
+
+	t.Run("not while the breaker is open", func(t *testing.T) {
+		f := newFixture(t, hang, func(c *Config) {
+			c.EventsTimeout, c.BreakerFailureThreshold = 100*time.Millisecond, 1
+		})
+		f.RecordOutcomeAsync(context.Background(), in)
+		waitFor(t, func() bool { return f.DroppedOutcomes() == 1 })
+		f.RecordOutcomeAsync(context.Background(), in)
+		if err := f.Shutdown(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if n := f.server.count(); n != 1 {
+			t.Errorf("%d requests reached the server, want 1", n)
+		}
+		if n := f.DroppedOutcomes(); n != 2 || f.logs.count(slog.LevelWarn, "outcome report lost") != 1 {
+			t.Errorf("DroppedOutcomes = %d, want 2: %s", n, f.logs)
+		}
+	})
+}
+
+func TestDroppedOutcomesAreLoggedRateLimited(t *testing.T) {
+	f := newFixture(t, fail, func(c *Config) { c.BreakerFailureThreshold = 1 })
+	in := OutcomeInput{DecisionID: testDecisionID, Type: OutcomeOTPVerify}
+	f.RecordOTPVerify(context.Background(), testDecisionID) // opens the breaker
+	for range 5 {
+		f.RecordOutcomeAsync(context.Background(), in)
+	}
+	waitFor(t, func() bool { return f.DroppedOutcomes() == 5 })
+	if n := f.logs.count(slog.LevelWarn, "outcome report lost"); n != 1 {
+		t.Errorf("%d records about lost outcomes, want 1", n)
+	}
+	f.clock.Advance(rateLimitInterval)
+	f.RecordOutcomeAsync(context.Background(), in)
+	waitFor(t, func() bool { return f.logs.count(slog.LevelWarn, `"suppressed":4`) == 1 })
+	if err := f.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := (*Client)(nil).DroppedOutcomes(); n != 0 {
+		t.Errorf("nil client: %d", n)
+	}
+}
+
+type panickingClock struct{}
+
+func (panickingClock) Now() time.Time { panic("clock " + testPhone) }
+
+func TestRecordOutcomeAsyncSurvivesAPanickingClock(t *testing.T) {
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/events" {
+			reply(202, acceptedBody)(w, r)
+			return
+		}
+		allow(w, r)
+	}, nil, WithClock(panickingClock{}))
+	if !f.RecordOutcomeAsync(context.Background(), OutcomeInput{DecisionID: testDecisionID, Type: OutcomeOTPVerify}) {
+		t.Fatal("not queued")
+	}
+	if err := f.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.server.count(); n != 1 {
+		t.Errorf("%d outcomes arrived", n)
+	}
+	if d := f.evaluate(); d.FailOpen {
+		t.Errorf("evaluation: %v", d.Err)
+	}
+	if n := f.logs.count(slog.LevelError, "Clock panicked"); n != 1 {
+		t.Errorf("the panic must be logged once, got %d", n)
+	}
+	assertNoLeaks(t, f.logs.String())
 }
 
 // TestOutcomeSurvivesAClosedKeepAliveConnection covers the race every pooled client
