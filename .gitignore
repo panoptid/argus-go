@@ -1,0 +1,7 @@
+/bin/
+/argus-doctor
+coverage.out
+.DS_Store
+.idea/
+.vscode/
+.obsidian/
