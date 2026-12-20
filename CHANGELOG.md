@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
 ### Changed
 
 - Evaluations, outcome reports and `NetIntel` each have a circuit breaker of their own.
@@ -22,12 +24,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `DefaultPhoneNormalizer` no longer guesses a foreign calling code for digits typed
   without `+` or `00` when a default country is known. They are read with the country's
   trunk prefix, as an international number that starts with its calling code, or, for a
-  country whose national numbers all have one length (NANP, Russia, Kazakhstan, India
-  and a few others), as a national number without trunk prefix; otherwise they are
-  refused. `(202) 555-0100` with `US` is now `+12025550100` instead of the Egyptian
-  `+2025550100`, `916 123 45 67` with `RU` is `+79161234567` instead of an Indian number.
-  Only digits that used to be read as a number of a country other than the default one
-  are affected.
+  country whose national numbers all have one length (NANP, Russia, Kazakhstan, India,
+  Spain and ~25 others — aligned with the PHP and .NET SDKs, including NANP area and
+  exchange leading-digit rules), as a national number without trunk prefix; otherwise
+  they are refused. Unknown or unassigned ISO codes without a calling code (`AQ`, `ZZ`)
+  are treated consistently as no default country. `(202) 555-0100` with `US` is now
+  `+12025550100` instead of the Egyptian `+2025550100`, `916 123 45 67` with `RU` is
+  `+79161234567` instead of an Indian number. Only digits that used to be read as a
+  number of a country other than the default one are affected.
 - `phone_prefix` never includes the last four digits of a number: a seven-digit number
   such as `+6831234` sends at most `+683`. When fewer than two digits would be left, no
   prefix is sent.
@@ -99,5 +103,6 @@ First public release of `github.com/panoptid/argus-go`.
 - IP addresses are validated before they are placed in a URL. Unsafe or over-long
   `Idempotency-Key` and `event_id` values are replaced by their SHA-256.
 
-[Unreleased]: https://github.com/panoptid/argus-go/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-go/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/panoptid/argus-go/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/panoptid/argus-go/releases/tag/v1.0.0
