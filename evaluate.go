@@ -89,6 +89,11 @@ type EvaluateInput struct {
 	// PhoneCountryISO is the ISO 3166-1 alpha-2 country of Phone, when known. It
 	// takes precedence over Config.DefaultCountryISO.
 	PhoneCountryISO string
+	// MarketCountryISO is the optional ISO 3166-1 alpha-2 country of the business
+	// market or flow (e.g. "ID", "KZ") for multi-country applications. It is
+	// strictly opt-in and never derived from Config.DefaultCountryISO or Phone.
+	// Setting MarketCountryISO requires Argus engine >= v3.1.0.
+	MarketCountryISO string
 	// AccountID is your user id or login. It is hashed locally and never sent.
 	AccountID string
 	// DeviceID identifies the app installation or device. It is hashed locally and
@@ -302,9 +307,10 @@ type evaluateEntities struct {
 }
 
 type evaluateAttributes struct {
-	PhoneCountryISO string  `json:"phone_country_iso,omitempty"`
-	PhonePrefix     string  `json:"phone_prefix,omitempty"`
-	Channel         Channel `json:"channel,omitempty"`
+	PhoneCountryISO  string  `json:"phone_country_iso,omitempty"`
+	MarketCountryISO string  `json:"market_country_iso,omitempty"`
+	PhonePrefix      string  `json:"phone_prefix,omitempty"`
+	Channel          Channel `json:"channel,omitempty"`
 }
 
 type evaluateSignals struct {
@@ -338,6 +344,7 @@ func (c *Client) evaluateRequest(ctx context.Context, event EventType, ip string
 	if attributes.PhoneCountryISO == "" {
 		attributes.PhoneCountryISO, _ = parseCountryISO(in.PhoneCountryISO)
 	}
+	attributes.MarketCountryISO, _ = parseCountryISO(in.MarketCountryISO)
 	if canonicalAccount(in.AccountID) != "" {
 		entities.AccountHash = c.hasher.HashAccount(in.AccountID)
 	}

@@ -293,6 +293,8 @@ func TestEvaluateDropsInvalidOptionalValues(t *testing.T) {
 		{"invalid phone", EvaluateInput{Phone: "12"}, ``},
 		{"invalid phone keeps the country", EvaluateInput{Phone: "12", PhoneCountryISO: "id"}, `"attributes":{"phone_country_iso":"ID"}`},
 		{"invalid country", EvaluateInput{PhoneCountryISO: "IDN"}, ``},
+		{"market country is trimmed and uppercased", EvaluateInput{MarketCountryISO: " id "}, `"attributes":{"market_country_iso":"ID"}`},
+		{"invalid market country", EvaluateInput{MarketCountryISO: "IDN"}, ``},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, reply(200, allowBody), nil)
@@ -344,6 +346,33 @@ func TestEvaluatePhoneAttributes(t *testing.T) {
 				t.Errorf("attributes = %+v, want prefix %s and country %s", *got, tc.prefix, tc.wantISO)
 			}
 		})
+	}
+}
+
+func TestEvaluateMarketCountryISOIsStrictlyOptIn(t *testing.T) {
+	f := newFixture(t, reply(200, allowBody), func(c *Config) { c.DefaultCountryISO = "ID" })
+
+	// Omitting MarketCountryISO never derives it from DefaultCountryISO or Phone.
+	f.EvaluateOTPSend(context.Background(), EvaluateInput{IP: testIP, Phone: "0812-0000-0123"})
+	omitted := f.server.last(t).Body
+	body := checkEvaluateBody(t, omitted, f.clock.Now())
+	if body.Attributes == nil || body.Attributes.PhoneCountryISO != "ID" || body.Attributes.MarketCountryISO != "" {
+		t.Fatalf("unexpected attributes when MarketCountryISO omitted: %+v", body.Attributes)
+	}
+	if strings.Contains(omitted, "market_country_iso") {
+		t.Errorf("market_country_iso must be omitted: %s", omitted)
+	}
+
+	// Explicit MarketCountryISO is normalized independently of the phone country.
+	f.EvaluateOTPSend(context.Background(), EvaluateInput{
+		IP:               testIP,
+		Phone:            "+491701234567",
+		MarketCountryISO: " id ",
+		Channel:          ChannelSMS,
+	})
+	body = checkEvaluateBody(t, f.server.last(t).Body, f.clock.Now())
+	if body.Attributes == nil || body.Attributes.PhoneCountryISO != "DE" || body.Attributes.MarketCountryISO != "ID" || body.Attributes.Channel != "sms" {
+		t.Fatalf("unexpected attributes with explicit MarketCountryISO: %+v", body.Attributes)
 	}
 }
 
