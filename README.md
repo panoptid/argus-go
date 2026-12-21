@@ -421,7 +421,8 @@ For multi-country applications that serve several markets under one API key, set
 `EvaluateInput.MarketCountryISO` (ISO 3166-1 alpha-2, e.g. `"ID"`, `"KZ"`) to report the
 business market/flow separately from the destination phone country. `MarketCountryISO` is
 strictly opt-in and never derived from `DefaultCountryISO` or `Phone`. Setting
-`market_country_iso` requires Argus engine `>= v3.1.0`.
+`market_country_iso` requires Argus engine `>= v3.1.0`; older engines reject unknown fields
+with HTTP 422 and the client fails open (`http_422`), so upgrade the engine before setting it.
 
 It knows trunk prefixes and calling codes, not numbering plans. With a country, digits
 without `+` or `00` are read with its trunk prefix, then as an international number that
