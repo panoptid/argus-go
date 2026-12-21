@@ -59,6 +59,7 @@ type Client struct {
 	asyncDone  bool
 	asyncGroup sync.WaitGroup
 
+	dropMu          sync.Mutex // serializes dropOutcome so DroppedOutcomes advances after logging
 	droppedOutcomes atomic.Int64
 	dropLog         rateLimit
 	phoneLog        rateLimit
