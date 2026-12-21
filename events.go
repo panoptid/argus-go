@@ -242,14 +242,16 @@ func (c *Client) dropOutcome(ctx context.Context, in OutcomeInput, reason string
 	if strings.TrimSpace(in.DecisionID) == "" {
 		return // the normal consequence of a fail-open decision: nothing to report
 	}
-	total := c.droppedOutcomes.Add(1)
-	suppressed, ok := c.dropLog.allow(c.clock.Now())
-	if !ok {
-		return
+	c.dropMu.Lock()
+	defer c.dropMu.Unlock()
+
+	total := c.droppedOutcomes.Load() + 1
+	if suppressed, ok := c.dropLog.allow(c.clock.Now()); ok {
+		attrs = append(attrs, slog.String("event_type", string(in.Type)), slog.String("reason", reason),
+			slog.Int64("dropped_total", total), slog.Int64("suppressed", suppressed))
+		c.log.log(ctx, slog.LevelWarn, "argus: outcome report lost, dropping it", attrs...)
 	}
-	attrs = append(attrs, slog.String("event_type", string(in.Type)), slog.String("reason", reason),
-		slog.Int64("dropped_total", total), slog.Int64("suppressed", suppressed))
-	c.log.log(ctx, slog.LevelWarn, "argus: outcome report lost, dropping it", attrs...)
+	c.droppedOutcomes.Store(total)
 }
 
 type outcomeRequest struct {
