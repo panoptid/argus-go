@@ -417,6 +417,12 @@ It also reads Arabic, Persian, Devanagari, Bengali, Thai, Lao, Myanmar, Khmer an
 full-width digits. `PhoneCountryISO` on the input overrides `DefaultCountryISO` for one
 call.
 
+For multi-country applications that serve several markets under one API key, set
+`EvaluateInput.MarketCountryISO` (ISO 3166-1 alpha-2, e.g. `"ID"`, `"KZ"`) to report the
+business market/flow separately from the destination phone country. `MarketCountryISO` is
+strictly opt-in and never derived from `DefaultCountryISO` or `Phone`. Setting
+`market_country_iso` requires Argus engine `>= v3.1.0`.
+
 It knows trunk prefixes and calling codes, not numbering plans. With a country, digits
 without `+` or `00` are read with its trunk prefix, then as an international number that
 starts with its calling code, then, only for a country whose national numbers all have one

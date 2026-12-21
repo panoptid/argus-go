@@ -207,9 +207,10 @@ type strictEvaluateRequest struct {
 		DeviceHash  string `json:"device_hash"`
 	} `json:"entities"`
 	Attributes *struct {
-		PhoneCountryISO string `json:"phone_country_iso"`
-		PhonePrefix     string `json:"phone_prefix"`
-		Channel         string `json:"channel"`
+		PhoneCountryISO  string `json:"phone_country_iso"`
+		MarketCountryISO string `json:"market_country_iso"`
+		PhonePrefix      string `json:"phone_prefix"`
+		Channel          string `json:"channel"`
 	} `json:"attributes"`
 	Signals *struct {
 		JA4         string `json:"ja4"`
@@ -263,6 +264,7 @@ func checkEvaluateBody(t testing.TB, body string, now time.Time) strictEvaluateR
 	if a := req.Attributes; a != nil {
 		match("phone_prefix", a.PhonePrefix, `^\+[1-9][0-9]{1,6}$`)
 		match("phone_country_iso", a.PhoneCountryISO, `^[A-Z]{2}$`)
+		match("market_country_iso", a.MarketCountryISO, `^[A-Z]{2}$`)
 		match("channel", a.Channel, `^(sms|whatsapp|voice|email|web|mobile)$`)
 	}
 	if s := req.Signals; s != nil {
