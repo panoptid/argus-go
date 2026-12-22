@@ -180,7 +180,9 @@ Well-known OTP delivery channel constants:
 
 Any custom channel slug matching `^[a-z][a-z0-9_-]{1,31}$` (2 to 32 ASCII characters,
 starting with a lowercase letter, followed by lowercase letters, digits, `_` or `-`) is
-also accepted:
+also accepted. Non-legacy channels (anything other than `sms`, `whatsapp`, `voice`,
+`email`) require Argus engine `>= v3.1.1`; older engine versions reject them with HTTP
+`422` and the SDK fails open (`http_422`), leaving protection off for those requests:
 
 ```go
 decision := client.EvaluateOTPSend(r.Context(), argus.EvaluateInput{

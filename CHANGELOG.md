@@ -15,7 +15,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Open channel slug support on `EvaluateInput.Channel`: trims whitespace, ASCII-lowercases,
   and accepts any delivery channel matching `^[a-z][a-z0-9_-]{1,31}$` (for example
   `Channel("vk")` or `Channel("telegram-gateway")`). Invalid values are omitted from the
-  request.
+  request. Non-legacy channels (other than `sms`, `whatsapp`, `voice`, `email`) require
+  Argus engine `>= v3.1.1` (older engines return HTTP `422` and fail open with `http_422`).
 
 ### Deprecated
 

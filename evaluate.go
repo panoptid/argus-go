@@ -38,7 +38,9 @@ const (
 
 // Channel is the optional delivery channel of an event. Any lowercase ASCII
 // slug matching ^[a-z][a-z0-9_-]{1,31}$ is accepted, including custom channels
-// such as Channel("vk") or Channel("telegram-gateway").
+// such as Channel("vk") or Channel("telegram-gateway"). Non-legacy channels
+// (other than sms, whatsapp, voice, email) require Argus engine >= v3.1.1;
+// older engines reject them with HTTP 422 and fail open with http_422.
 type Channel string
 
 // Well-known OTP delivery channels. Any custom channel slug matching
