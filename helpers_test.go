@@ -265,7 +265,7 @@ func checkEvaluateBody(t testing.TB, body string, now time.Time) strictEvaluateR
 		match("phone_prefix", a.PhonePrefix, `^\+[1-9][0-9]{1,6}$`)
 		match("phone_country_iso", a.PhoneCountryISO, `^[A-Z]{2}$`)
 		match("market_country_iso", a.MarketCountryISO, `^[A-Z]{2}$`)
-		match("channel", a.Channel, `^(sms|whatsapp|voice|email|web|mobile)$`)
+		match("channel", a.Channel, `^[a-z][a-z0-9_-]{1,31}$`)
 	}
 	if s := req.Signals; s != nil {
 		match("ja4", s.JA4, `^[tq][0-9a-z]{9}_[0-9a-f]{12}_[0-9a-f]{12}$`)

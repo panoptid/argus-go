@@ -278,8 +278,9 @@ func TestEvaluateDropsInvalidOptionalValues(t *testing.T) {
 		in   EvaluateInput
 		want string // the JSON after "ip", or empty when nothing else is sent
 	}{
-		{"unknown channel", EvaluateInput{Channel: "pigeon"}, ``},
+		{"invalid channel", EvaluateInput{Channel: "sms/wa"}, ``},
 		{"channel is canonical", EvaluateInput{Channel: " WhatsApp "}, `"attributes":{"channel":"whatsapp"}`},
+		{"custom channel slug", EvaluateInput{Channel: "telegram-gateway"}, `"attributes":{"channel":"telegram-gateway"}`},
 		{"malformed JA4", EvaluateInput{JA4: "T13D1516H2_8daaf6152771"}, ``},
 		{"JA4 is trimmed", EvaluateInput{JA4: " " + valid + "\n"}, `"signals":{"ja4":"` + valid + `"}`},
 		{"empty attestation", EvaluateInput{Attestation: &Attestation{}}, ``},
@@ -374,6 +375,121 @@ func TestEvaluateMarketCountryISOIsStrictlyOptIn(t *testing.T) {
 	if body.Attributes == nil || body.Attributes.PhoneCountryISO != "DE" || body.Attributes.MarketCountryISO != "ID" || body.Attributes.Channel != "sms" {
 		t.Fatalf("unexpected attributes with explicit MarketCountryISO: %+v", body.Attributes)
 	}
+}
+
+func TestEvaluateChannels(t *testing.T) {
+	maxSlug := "a" + strings.Repeat("b", 31)
+	tooLongSlug := "a" + strings.Repeat("b", 32)
+
+	t.Run("well-known constants", func(t *testing.T) {
+		for _, tc := range []struct {
+			ch   Channel
+			want string
+		}{
+			{ChannelSMS, "sms"},
+			{ChannelWhatsApp, "whatsapp"},
+			{ChannelTelegram, "telegram"},
+			{ChannelViber, "viber"},
+			{ChannelVoice, "voice"},
+			{ChannelFlashCall, "flashcall"},
+			{ChannelPush, "push"},
+			{ChannelRCS, "rcs"},
+			{ChannelEmail, "email"},
+			{ChannelLine, "line"},
+			{ChannelZalo, "zalo"},
+			{ChannelWeChat, "wechat"},
+			{ChannelKakaoTalk, "kakaotalk"},
+		} {
+			if string(tc.ch) != tc.want {
+				t.Errorf("constant value = %q, want %q", tc.ch, tc.want)
+			}
+			f := newFixture(t, reply(200, allowBody), nil)
+			if d := f.EvaluateOTPSend(context.Background(), EvaluateInput{IP: testIP, Channel: tc.ch}); d.FailOpen {
+				t.Fatalf("channel %q failed open: %v", tc.ch, d.Err)
+			}
+			body := checkEvaluateBody(t, f.server.last(t).Body, f.clock.Now())
+			if body.Attributes == nil || body.Attributes.Channel != tc.want {
+				t.Errorf("channel %q sent as %+v, want %q", tc.ch, body.Attributes, tc.want)
+			}
+		}
+	})
+
+	t.Run("custom slugs and normalization", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			in   Channel
+			want string
+		}{
+			{"two-char custom slug", Channel("vk"), "vk"},
+			{"hyphenated custom slug", Channel("telegram-gateway"), "telegram-gateway"},
+			{"underscored custom slug", Channel("whatsapp_business"), "whatsapp_business"},
+			{"digits and punctuation", Channel("otp_2-v1"), "otp_2-v1"},
+			{"max 32-char slug", Channel(maxSlug), maxSlug},
+			{"uppercase normalized", Channel("Telegram"), "telegram"},
+			{"trimmed and lowercased", Channel("  Telegram-Gateway \t\n"), "telegram-gateway"},
+			{"uppercase custom slug", Channel("VK"), "vk"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFixture(t, reply(200, allowBody), nil)
+				if d := f.EvaluateOTPSend(context.Background(), EvaluateInput{IP: testIP, Channel: tc.in}); d.FailOpen {
+					t.Fatalf("failed open: %v", d.Err)
+				}
+				body := checkEvaluateBody(t, f.server.last(t).Body, f.clock.Now())
+				if body.Attributes == nil || body.Attributes.Channel != tc.want {
+					t.Errorf("channel %q sent as %+v, want %q", tc.in, body.Attributes, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("legacy surface channels remain wire-compatible", func(t *testing.T) {
+		//nolint:staticcheck // intentionally testing deprecated constants for v1.x wire compatibility
+		legacy := []struct {
+			ch   Channel
+			want string
+		}{
+			{ChannelWeb, "web"},
+			{ChannelMobile, "mobile"},
+		}
+		for _, tc := range legacy {
+			f := newFixture(t, reply(200, allowBody), nil)
+			if d := f.EvaluateLoginAttempt(context.Background(), EvaluateInput{IP: testIP, Channel: tc.ch}); d.FailOpen {
+				t.Fatalf("legacy channel %q failed open: %v", tc.ch, d.Err)
+			}
+			body := checkEvaluateBody(t, f.server.last(t).Body, f.clock.Now())
+			if body.Attributes == nil || body.Attributes.Channel != tc.want {
+				t.Errorf("legacy channel %q sent as %+v, want %q", tc.ch, body.Attributes, tc.want)
+			}
+		}
+	})
+
+	t.Run("invalid slugs are omitted", func(t *testing.T) {
+		for _, raw := range []Channel{
+			"",
+			"   ",
+			"a",
+			"__empty__",
+			"-sms",
+			"1sms",
+			"sms/wa",
+			"sms!",
+			"sms wa",
+			"sms.v2",
+			Channel(tooLongSlug),
+			"смс",
+			"\u212Asms", // Kelvin sign must not fold into ASCII 'k'
+		} {
+			f := newFixture(t, reply(200, allowBody), nil)
+			if d := f.EvaluateOTPSend(context.Background(), EvaluateInput{IP: testIP, Channel: raw}); d.FailOpen {
+				t.Fatalf("invalid channel %q failed open: %v", raw, d.Err)
+			}
+			wire := f.server.last(t).Body
+			body := checkEvaluateBody(t, wire, f.clock.Now())
+			if body.Attributes != nil || strings.Contains(wire, "channel") {
+				t.Errorf("invalid channel %q must be omitted, got body = %s", raw, wire)
+			}
+		}
+	})
 }
 
 func TestEvaluateSanitizesTokens(t *testing.T) {
