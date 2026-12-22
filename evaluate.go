@@ -36,17 +36,32 @@ const (
 	DecisionBlock     Action = "block"
 )
 
-// Channel is the delivery or surface channel of an event.
+// Channel is the optional delivery channel of an event. Any lowercase ASCII
+// slug matching ^[a-z][a-z0-9_-]{1,31}$ is accepted, including custom channels
+// such as Channel("vk") or Channel("telegram-gateway").
 type Channel string
 
-// Channels accepted by Argus.
+// Well-known OTP delivery channels. Any custom channel slug matching
+// ^[a-z][a-z0-9_-]{1,31}$ is also accepted.
 const (
-	ChannelSMS      Channel = "sms"
-	ChannelWhatsApp Channel = "whatsapp"
-	ChannelVoice    Channel = "voice"
-	ChannelEmail    Channel = "email"
-	ChannelWeb      Channel = "web"
-	ChannelMobile   Channel = "mobile"
+	ChannelSMS       Channel = "sms"
+	ChannelWhatsApp  Channel = "whatsapp"
+	ChannelTelegram  Channel = "telegram"
+	ChannelViber     Channel = "viber"
+	ChannelVoice     Channel = "voice"
+	ChannelFlashCall Channel = "flashcall"
+	ChannelPush      Channel = "push"
+	ChannelRCS       Channel = "rcs"
+	ChannelEmail     Channel = "email"
+	ChannelLine      Channel = "line"
+	ChannelZalo      Channel = "zalo"
+	ChannelWeChat    Channel = "wechat"
+	ChannelKakaoTalk Channel = "kakaotalk"
+
+	// Deprecated: Surface channels are no longer used; omit Channel for login attempts or pass an OTP delivery channel.
+	ChannelWeb Channel = "web"
+	// Deprecated: Surface channels are no longer used; omit Channel for login attempts or pass an OTP delivery channel.
+	ChannelMobile Channel = "mobile"
 )
 
 // Attestation status and provider values accepted by Argus.
@@ -74,7 +89,7 @@ type Attestation struct {
 // EvaluateInput describes one event. Only IP is required, but every identifier you
 // add makes the decision better.
 //
-// A malformed optional value (an unknown channel, a broken JA4) is left out of the
+// A malformed optional value (an invalid channel, a broken JA4) is left out of the
 // request: it costs that signal, never the whole evaluation.
 type EvaluateInput struct {
 	// IP is the end user's address, without a port. Behind a proxy, resolve it from
@@ -100,6 +115,9 @@ type EvaluateInput struct {
 	// never sent.
 	DeviceID string
 
+	// Channel is the optional OTP delivery channel (for example ChannelSMS,
+	// ChannelWhatsApp, ChannelTelegram, or a custom slug matching
+	// ^[a-z][a-z0-9_-]{1,31}$). Omit for login attempts.
 	Channel Channel
 	// JA4 is the TLS fingerprint computed by your edge proxy.
 	JA4         string
@@ -385,12 +403,22 @@ func wireTime(t, now time.Time) string {
 }
 
 func validChannel(channel Channel) Channel {
-	channel = Channel(asciiLower(strings.TrimSpace(string(channel))))
-	switch channel {
-	case ChannelSMS, ChannelWhatsApp, ChannelVoice, ChannelEmail, ChannelWeb, ChannelMobile:
-		return channel
+	s := asciiLower(strings.TrimSpace(string(channel)))
+	if len(s) < 2 || len(s) > 32 {
+		return ""
 	}
-	return ""
+	if s[0] < 'a' || s[0] > 'z' {
+		return ""
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '_' && c != '-' {
+			return ""
+		}
+	}
+	return Channel(s)
 }
 
 var ja4Pattern = regexp.MustCompile(`^[tq][0-9a-z]{9}_[0-9a-f]{12}_[0-9a-f]{12}$`)

@@ -7,6 +7,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Well-known OTP delivery channel constants on `Channel`: `ChannelTelegram`,
+  `ChannelViber`, `ChannelFlashCall`, `ChannelPush`, `ChannelRCS`, `ChannelLine`,
+  `ChannelZalo`, `ChannelWeChat`, and `ChannelKakaoTalk`.
+- Open channel slug support on `EvaluateInput.Channel`: trims whitespace, ASCII-lowercases,
+  and accepts any delivery channel matching `^[a-z][a-z0-9_-]{1,31}$` (for example
+  `Channel("vk")` or `Channel("telegram-gateway")`). Invalid values are omitted from the
+  request.
+
+### Deprecated
+
+- `ChannelWeb` and `ChannelMobile` are deprecated: surface channels are no longer used;
+  omit `Channel` for login attempts or pass an OTP delivery channel. Both constants remain
+  available and wire-compatible in `v1.x`.
+
 ## [1.2.1] - 2026-12-21
 
 ### Fixed

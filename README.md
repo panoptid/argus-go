@@ -36,6 +36,7 @@ your service                              Argus
 - [Installation](#installation)
 - [Quick start: OTP](#quick-start-otp)
 - [Quick start: login](#quick-start-login)
+- [Channels](#channels)
 - [IP intelligence](#ip-intelligence)
 - [Configuration](#configuration)
 - [Timeouts](#timeouts)
@@ -136,8 +137,7 @@ a fail-open decision has, and skip it.
 ```go
 decision := client.EvaluateLoginAttempt(r.Context(), argus.EvaluateInput{
 	IP:        clientIP,
-	AccountID: login, // hashed locally, never sent
-	Channel:   argus.ChannelWeb,
+	AccountID: login,                 // hashed locally, never sent
 	JA4:       r.Header.Get("X-JA4"), // optional: the TLS fingerprint from your own proxy
 })
 if decision.Blocked() {
@@ -154,6 +154,46 @@ if checkPassword(login, password) {
 
 When you learn the truth later, tell Argus: `RecordFraudConfirmed` for confirmed fraud,
 `RecordFalsePositive` for a legitimate user who was challenged or blocked.
+
+## Channels
+
+`EvaluateInput.Channel` is optional. Pass the delivery channel on OTP evaluations; omit
+it for login attempts.
+
+Well-known OTP delivery channel constants:
+
+| Constant | Wire value |
+|---|---|
+| `argus.ChannelSMS` | `sms` |
+| `argus.ChannelWhatsApp` | `whatsapp` |
+| `argus.ChannelTelegram` | `telegram` |
+| `argus.ChannelViber` | `viber` |
+| `argus.ChannelVoice` | `voice` |
+| `argus.ChannelFlashCall` | `flashcall` |
+| `argus.ChannelPush` | `push` |
+| `argus.ChannelRCS` | `rcs` |
+| `argus.ChannelEmail` | `email` |
+| `argus.ChannelLine` | `line` |
+| `argus.ChannelZalo` | `zalo` |
+| `argus.ChannelWeChat` | `wechat` |
+| `argus.ChannelKakaoTalk` | `kakaotalk` |
+
+Any custom channel slug matching `^[a-z][a-z0-9_-]{1,31}$` (2 to 32 ASCII characters,
+starting with a lowercase letter, followed by lowercase letters, digits, `_` or `-`) is
+also accepted:
+
+```go
+decision := client.EvaluateOTPSend(r.Context(), argus.EvaluateInput{
+	IP:      clientIP,
+	Phone:   phone,
+	Channel: argus.Channel("telegram-gateway"), // or argus.Channel("vk")
+})
+```
+
+Leading and trailing whitespace is trimmed and ASCII uppercase letters are lowercased
+before validation (for example, `argus.Channel("Telegram")` is sent as `"telegram"`). A
+value that does not match `^[a-z][a-z0-9_-]{1,31}$` is omitted from the request rather
+than failing the evaluation.
 
 ## IP intelligence
 
@@ -364,7 +404,7 @@ Phone numbers, account ids and device ids never leave your process. What Argus r
 | `Phone` | `phone_hash`, the first `PhonePrefixDigits` digits but never the last four, the country |
 | `AccountID` | `account_hash` |
 | `DeviceID` | `device_hash` |
-| `IP`, `Channel`, `JA4`, `Attestation` | as given, after validation |
+| `IP`, `Channel`, `JA4`, `Attestation` | as given, after normalization and validation |
 | `EventID`, `IdempotencyKey` | as given: do not put personal data in them |
 
 A hash is the key version, a colon and the lowercase hexadecimal HMAC-SHA256:
@@ -425,7 +465,7 @@ business market/flow separately from the destination phone country:
 decision := client.EvaluateOTPSend(r.Context(), argus.EvaluateInput{
 	IP:               clientIP,
 	Phone:            phone,            // E.164, e.g. "+4915123456789"
-	Channel:          argus.ChannelSMS, // or argus.ChannelWhatsApp, argus.ChannelVoice
+	Channel:          argus.ChannelSMS, // or argus.ChannelWhatsApp, argus.ChannelTelegram, argus.ChannelVoice
 	MarketCountryISO: marketCountryISO, // e.g. "ID" (the market/flow the user is registering in)
 })
 ```
