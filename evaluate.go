@@ -121,6 +121,13 @@ type EvaluateInput struct {
 	// ChannelWhatsApp, ChannelTelegram, or a custom slug matching
 	// ^[a-z][a-z0-9_-]{1,31}$). Omit for login attempts.
 	Channel Channel
+	// Context carries optional universal lowercase key/value dimensions (for
+	// example brand, locale, flow, or platform; max 16 pairs). Keys and values
+	// are trimmed and ASCII-lowercased locally; invalid or sensitive entries are
+	// dropped before sending without failing the evaluation. Adding Context
+	// makes EvaluateInput non-comparable with ==; do not mutate the map while
+	// Evaluate is running. Requires Argus engine >= v3.2.0.
+	Context map[string]string
 	// JA4 is the TLS fingerprint computed by your edge proxy.
 	JA4         string
 	Attestation *Attestation
@@ -140,13 +147,20 @@ type EvaluateInput struct {
 // it can be formatted and encoded without recursion.
 type plainEvaluateInput EvaluateInput
 
-// masked returns in with the IP address and the identifiers masked.
+// masked returns in with the IP address, identifiers, and context values masked.
 func (in EvaluateInput) masked() plainEvaluateInput {
 	in.IP = mask(in.IP)
 	in.Phone = mask(in.Phone)
 	in.AccountID = mask(in.AccountID)
 	in.DeviceID = mask(in.DeviceID)
 	in.IdempotencyKey = mask(in.IdempotencyKey)
+	if len(in.Context) > 0 {
+		cloned := make(map[string]string, len(in.Context))
+		for k, v := range in.Context {
+			cloned[k] = mask(v)
+		}
+		in.Context = cloned
+	}
 	return plainEvaluateInput(in)
 }
 
@@ -327,10 +341,18 @@ type evaluateEntities struct {
 }
 
 type evaluateAttributes struct {
-	PhoneCountryISO  string  `json:"phone_country_iso,omitempty"`
-	MarketCountryISO string  `json:"market_country_iso,omitempty"`
-	PhonePrefix      string  `json:"phone_prefix,omitempty"`
-	Channel          Channel `json:"channel,omitempty"`
+	PhoneCountryISO  string            `json:"phone_country_iso,omitempty"`
+	MarketCountryISO string            `json:"market_country_iso,omitempty"`
+	PhonePrefix      string            `json:"phone_prefix,omitempty"`
+	Channel          Channel           `json:"channel,omitempty"`
+	Context          map[string]string `json:"context,omitempty"`
+}
+
+func (a evaluateAttributes) orNil() *evaluateAttributes {
+	if a.PhoneCountryISO == "" && a.MarketCountryISO == "" && a.PhonePrefix == "" && a.Channel == "" && len(a.Context) == 0 {
+		return nil
+	}
+	return &a
 }
 
 type evaluateSignals struct {
@@ -372,6 +394,15 @@ func (c *Client) evaluateRequest(ctx context.Context, event EventType, ip string
 		entities.DeviceHash = c.hasher.HashDevice(in.DeviceID)
 	}
 	attributes.Channel = validChannel(in.Channel)
+	if cleanCtx, dropped := sanitizeContext(in.Context); dropped > 0 {
+		attributes.Context = cleanCtx
+		if suppressed, ok := c.contextLog.allow(c.clock.Now()); ok {
+			c.log.log(ctx, slog.LevelWarn, "argus: invalid or sensitive context entries omitted",
+				slog.String("event_type", string(event)), slog.Int("dropped", dropped), slog.Int64("suppressed", suppressed))
+		}
+	} else {
+		attributes.Context = cleanCtx
+	}
 
 	return evaluateRequest{
 		EventID:    eventID(in.EventID),
@@ -379,7 +410,7 @@ func (c *Client) evaluateRequest(ctx context.Context, event EventType, ip string
 		OccurredAt: wireTime(in.OccurredAt, c.clock.Now()),
 		IP:         ip,
 		Entities:   nonZero(entities),
-		Attributes: nonZero(attributes),
+		Attributes: attributes.orNil(),
 		Signals: nonZero(evaluateSignals{
 			JA4:         validJA4(in.JA4),
 			Attestation: validAttestation(in.Attestation),

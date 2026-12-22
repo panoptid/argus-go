@@ -7,6 +7,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `EvaluateInput.Context` (`map[string]string`) for optional universal lowercase client
+  dimensions (`attributes.context`, max 16 pairs). Locally trims and ASCII-lowercases
+  keys/values, drops invalid or sensitive/PII entries without logging key names, masks
+  values in `String()`/`LogValue()`/`MarshalJSON()` without mutating caller maps, and
+  omits empty `context`/`attributes` on the wire. Requires Argus engine `>= v3.2.0`.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added

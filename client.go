@@ -63,6 +63,7 @@ type Client struct {
 	droppedOutcomes atomic.Int64
 	dropLog         rateLimit
 	phoneLog        rateLimit
+	contextLog      rateLimit
 }
 
 // New returns a client for cfg. It makes no network call. The only errors are

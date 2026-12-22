@@ -477,6 +477,14 @@ decision := client.EvaluateOTPSend(r.Context(), argus.EvaluateInput{
 reject unknown fields with HTTP 422 and the client fails open (`http_422`), so upgrade
 the engine before setting it.
 
+For additional client dimensions (for example `brand`, `locale`, `flow`, or `platform`),
+pass `EvaluateInput.Context` (requires Argus engine `>= v3.2.0`). Up to 16 lowercase
+key/value pairs are sent under `attributes.context`; keys and values are trimmed and
+ASCII-lowercased locally, and invalid, sensitive, or PII-like entries are omitted
+without failing the evaluation or logging key names. Note that adding a map field makes
+`EvaluateInput` non-comparable with `==`; do not mutate `Context` concurrently during
+`Evaluate`.
+
 It knows trunk prefixes and calling codes, not numbering plans. With a country, digits
 without `+` or `00` are read with its trunk prefix, then as an international number that
 starts with its calling code, then, only for a country whose national numbers all have one
