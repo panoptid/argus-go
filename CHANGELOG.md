@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
 ### Added
 
 - Well-known OTP delivery channel constants on `Channel`: `ChannelTelegram`,
@@ -140,7 +142,8 @@ First public release of `github.com/panoptid/argus-go`.
 - IP addresses are validated before they are placed in a URL. Unsafe or over-long
   `Idempotency-Key` and `event_id` values are replaced by their SHA-256.
 
-[Unreleased]: https://github.com/panoptid/argus-go/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/panoptid/argus-go/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/panoptid/argus-go/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/panoptid/argus-go/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/panoptid/argus-go/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/panoptid/argus-go/compare/v1.0.0...v1.1.0
