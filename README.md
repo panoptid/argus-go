@@ -127,6 +127,12 @@ In a queue worker or a command use the synchronous methods: `RecordOTPVerify`,
 `RecordOTPSendFailed` and `RecordOutcome`. All of them accept the empty decision id that
 a fail-open decision has, and skip it.
 
+Set `IdempotencyKey` on `EvaluateInput` if your own endpoint may be retried: for 60
+seconds Argus answers a repeated key with the same decision when the payload matches.
+Reuse a key **only** for network retries of the exact same attempt — generate a fresh key
+for every new user click, resend, or delivery-channel cascade step (reusing a key with
+different attributes returns HTTP `409 Conflict` and fails open).
+
 > **Pass the end user's IP address, without a port.** `r.RemoteAddr` includes a port, and
 > behind a load balancer it is the balancer's address. Take the address from a header that
 > your own proxy sets, and never trust one that a client can send. An address with a port
@@ -406,7 +412,7 @@ Phone numbers, account ids and device ids never leave your process. What Argus r
 | `Phone` | `phone_hash`, the first `PhonePrefixDigits` digits but never the last four, the country |
 | `AccountID` | `account_hash` |
 | `DeviceID` | `device_hash` |
-| `IP`, `Channel`, `JA4`, `Attestation` | as given, after normalization and validation |
+| `IP`, `Channel`, `MarketCountryISO`, `Context`, `JA4`, `Attestation` | as given, after normalization and validation |
 | `EventID`, `IdempotencyKey` | as given: do not put personal data in them |
 
 A hash is the key version, a colon and the lowercase hexadecimal HMAC-SHA256:
