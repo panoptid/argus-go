@@ -47,18 +47,30 @@ goes into a file with a build constraint, as in `internal/transport/health_go124
 
 ## Updating the phone prefix tables
 
-`phone_country.go` holds the country tables of the Argus server, so that both sides
-resolve a phone prefix to the same country. The server treats the prefix as
-authoritative, so a difference would make the two disagree about the same number.
+`dial_codes.go` holds the ITU-T E.164 calling-prefix tables used by
+`CountryISOFromPhonePrefix`, so that this SDK and the Argus API resolve an
+unambiguous phone prefix to the same ISO 3166-1 alpha-2 country code. The API
+treats the prefix as authoritative, so any drift would make client and API
+disagree about the same number.
 
-Do not edit the tables or `CountryISOFromPhonePrefix` by hand. When the server's
-`phone_country.go` changes:
+Do not edit the tables or `CountryISOFromPhonePrefix` by hand. The canonical
+source of truth is the language-neutral JSON contract fixture `dial_codes.json`
+(`schema_version: 1`) with keys `nanp_default_country`, `two_digit`,
+`three_digit`, `uk_crown_dependency`, and `nanp_non_us`. When `dial_codes.json`
+changes:
 
-1. Copy the tables and the function body as they are. Only the package name
-   and the doc comments may differ.
-2. Update the sizes in `TestCountryTablesAreComplete` and add the server's new test
-   cases to `phone_test.go`.
-3. Release it as a minor version with a changelog entry.
+1. Update `e164TwoDigit`, `e164ThreeDigit`, `ukCrownDependency`, `nanpNonUS`,
+   and (if changed) the NANP default country in `dial_codes.go` to match the
+   JSON fixture.
+2. Verify 100% parity against the fixture:
+
+   ```bash
+   ARGUS_DIAL_CODES_JSON=/path/to/dial_codes.json go test -race -count=1 -run TestCountryTablesMatchDialCodesJSON ./...
+   ```
+
+3. Update the sizes in `TestCountryTablesAreComplete` and add any new prefix
+   resolution test cases to `phone_test.go`.
+4. Release it as a minor version with a changelog entry.
 
 ## Changing the hashing or normalization rules
 

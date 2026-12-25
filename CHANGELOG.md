@@ -7,6 +7,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Moved the E.164 calling-prefix tables into `dial_codes.go`, documented syncing them
+  from the canonical `dial_codes.json` contract fixture, added an optional
+  `ARGUS_DIAL_CODES_JSON` parity test, and extended repository hygiene checks to cover
+  `ARGUS_*` environment variables, Go package declarations, and Go file references.
+
 ## [1.4.0] - 2026-12-22
 
 ### Added

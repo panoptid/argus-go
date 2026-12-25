@@ -2,9 +2,10 @@ package argus
 
 import "strings"
 
-// The tables and CountryISOFromPhonePrefix below are kept identical to the Argus
-// server, which treats an unambiguous phone prefix as authoritative for the
-// country of a phone number. Do not edit them by hand; see CONTRIBUTING.md.
+// The tables and CountryISOFromPhonePrefix below follow the canonical PanoptID
+// Argus API calling-prefix contract (dial_codes.json), which treats an
+// unambiguous phone prefix as authoritative for the country of a phone number.
+// Do not edit them by hand; see CONTRIBUTING.md.
 
 // e164TwoDigit maps unambiguous 2-digit ITU-T E.164 calling prefixes to
 // ISO 3166-1 alpha-2 country codes, including the +7 split between

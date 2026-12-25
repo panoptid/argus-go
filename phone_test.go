@@ -1,6 +1,8 @@
 package argus
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -153,7 +155,7 @@ func TestSafePhonePrefix(t *testing.T) {
 	}
 }
 
-// TestCountryISOFromPhonePrefix mirrors the test cases of the Argus server.
+// TestCountryISOFromPhonePrefix verifies country resolution against the Argus API contract.
 func TestCountryISOFromPhonePrefix(t *testing.T) {
 	for prefix, want := range map[string]string{
 		"+62812": "ID", "+35988": "BG", "+60123": "MY", "+99450": "AZ", "+99559": "GE", "+99290": "TJ",
@@ -182,7 +184,8 @@ func TestCountryISOFromPhonePrefix(t *testing.T) {
 }
 
 // TestCountryTablesAreComplete catches an accidental edit of the tables, which must
-// stay identical to the server's. Update the sizes together with the tables.
+// stay aligned with the canonical dial_codes.json contract fixture. Update the sizes
+// together with the tables.
 func TestCountryTablesAreComplete(t *testing.T) {
 	for name, tc := range map[string]struct {
 		table      map[string]string
@@ -216,6 +219,92 @@ func TestCallingCodes(t *testing.T) {
 	for code := range nationalLengths {
 		if iso, ok := CountryISOFromPhonePrefix("+" + code + "2000"); !ok && code != "1" {
 			t.Errorf("national length for the unknown calling code %s (%s)", code, iso)
+		}
+	}
+}
+
+type dialCodesFixture struct {
+	SchemaVersion      int               `json:"schema_version"`
+	NANPDefaultCountry string            `json:"nanp_default_country"`
+	TwoDigit           map[string]string `json:"two_digit"`
+	ThreeDigit         map[string]string `json:"three_digit"`
+	UKCrownDependency  map[string]string `json:"uk_crown_dependency"`
+	NANPNonUS          map[string]string `json:"nanp_non_us"`
+}
+
+// TestCountryTablesMatchDialCodesJSON verifies 100% table and resolution parity
+// against the language-neutral dial_codes.json contract fixture when
+// ARGUS_DIAL_CODES_JSON is set.
+func TestCountryTablesMatchDialCodesJSON(t *testing.T) {
+	path := strings.TrimSpace(os.Getenv("ARGUS_DIAL_CODES_JSON"))
+	if path == "" {
+		t.Skip("ARGUS_DIAL_CODES_JSON is not set")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read ARGUS_DIAL_CODES_JSON: %v", err)
+	}
+	var fixture dialCodesFixture
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("decode ARGUS_DIAL_CODES_JSON: %v", err)
+	}
+	if fixture.SchemaVersion != 1 {
+		t.Fatalf("unexpected schema_version %d, want 1", fixture.SchemaVersion)
+	}
+	if !countryPattern.MatchString(fixture.NANPDefaultCountry) {
+		t.Fatalf("invalid nanp_default_country %q", fixture.NANPDefaultCountry)
+	}
+
+	assertPrefixTableEqual(t, "two_digit", e164TwoDigit, fixture.TwoDigit)
+	assertPrefixTableEqual(t, "three_digit", e164ThreeDigit, fixture.ThreeDigit)
+	assertPrefixTableEqual(t, "uk_crown_dependency", ukCrownDependency, fixture.UKCrownDependency)
+	assertPrefixTableEqual(t, "nanp_non_us", nanpNonUS, fixture.NANPNonUS)
+
+	checkedDefault := 0
+	for _, prefix := range []string{"1202", "1212", "1415"} {
+		if _, nonUS := fixture.NANPNonUS[prefix]; nonUS {
+			continue
+		}
+		checkedDefault++
+		got, ok := CountryISOFromPhonePrefix("+" + prefix)
+		if !ok || got != fixture.NANPDefaultCountry {
+			t.Errorf("CountryISOFromPhonePrefix(+%s) = %q, %v; want %q, true", prefix, got, ok, fixture.NANPDefaultCountry)
+		}
+	}
+	if checkedDefault == 0 {
+		t.Fatal("no default NANP prefix was available to check nanp_default_country")
+	}
+	for _, table := range []map[string]string{
+		fixture.TwoDigit,
+		fixture.ThreeDigit,
+		fixture.UKCrownDependency,
+		fixture.NANPNonUS,
+	} {
+		for prefix, want := range table {
+			got, ok := CountryISOFromPhonePrefix("+" + prefix)
+			if !ok || got != want {
+				t.Errorf("CountryISOFromPhonePrefix(+%s) = %q, %v; want %q, true", prefix, got, ok, want)
+			}
+		}
+	}
+}
+
+func assertPrefixTableEqual(t *testing.T, name string, got, want map[string]string) {
+	t.Helper()
+	if len(want) == 0 {
+		t.Errorf("%s fixture table is empty", name)
+		return
+	}
+	for k, wv := range want {
+		if gv, ok := got[k]; !ok {
+			t.Errorf("%s: missing key %q (want %q)", name, k, wv)
+		} else if gv != wv {
+			t.Errorf("%s[%q] = %q, want %q", name, k, gv, wv)
+		}
+	}
+	for k, gv := range got {
+		if _, ok := want[k]; !ok {
+			t.Errorf("%s: unexpected extra key %q = %q", name, k, gv)
 		}
 	}
 }
