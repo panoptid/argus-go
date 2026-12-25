@@ -23,6 +23,9 @@ func TestRepositoryHygiene(t *testing.T) {
 		link        = regexp.MustCompile(`\b(?:https?|ftp)://[^\s"'<>)\x60\\]+`)
 		homePath    = regexp.MustCompile(`(?:^|[\s"'=(\x60])/(?:root|home|Users)/`)
 		privateKey  = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE`)
+		argusEnv    = regexp.MustCompile(`\bARGUS_[A-Z0-9_]+\b`)
+		pkgRef      = regexp.MustCompile(`(?m)(?:^|//\s*|["'\x60])package\s+([a-z][a-z0-9_]*)\b`)
+		goFileRef   = regexp.MustCompile(`\b[a-z][a-z0-9_]*\.go\b`)
 		documentary = []netip.Prefix{
 			netip.MustParsePrefix("127.0.0.0/8"),
 			netip.MustParsePrefix("10.0.0.0/8"),
@@ -40,9 +43,17 @@ func TestRepositoryHygiene(t *testing.T) {
 			"api.panoptid.online", "panoptid.online", "github.com", "pkg.go.dev", "go.dev", "img.shields.io",
 			"keepachangelog.com", "semver.org", "localhost",
 		}
+		allowedEnv = []string{
+			"ARGUS_API_KEY", "ARGUS_BASE_URL", "ARGUS_DIAL_CODES_JSON", "ARGUS_HMAC_SECRET",
+		}
+		allowedPackages = []string{
+			"argus", "argus_test", "main", "transport",
+		}
 	)
 
 	scanned := 0
+	goFiles := make(map[string]bool)
+	texts := make(map[string]string)
 	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -55,6 +66,9 @@ func TestRepositoryHygiene(t *testing.T) {
 			}
 			return nil
 		}
+		if strings.HasSuffix(path, ".go") {
+			goFiles[filepath.Base(path)] = true
+		}
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -64,6 +78,7 @@ func TestRepositoryHygiene(t *testing.T) {
 		}
 		scanned++
 		text := string(content)
+		texts[path] = text
 
 		for _, match := range ipv4.FindAllString(text, -1) {
 			addr, err := netip.ParseAddr(match)
@@ -103,14 +118,47 @@ func TestRepositoryHygiene(t *testing.T) {
 		if privateKey.MatchString(text) {
 			t.Errorf("%s contains a private key", path)
 		}
+		for _, match := range argusEnv.FindAllString(text, -1) {
+			if !slices.Contains(allowedEnv, match) {
+				t.Errorf("%s contains unexpected environment variable %s", path, match)
+			}
+		}
+		for _, match := range pkgRef.FindAllStringSubmatch(text, -1) {
+			if !slices.Contains(allowedPackages, match[1]) {
+				t.Errorf("%s references unexpected Go package %q", path, match[1])
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	for path, text := range texts {
+		slashed := filepath.ToSlash(path)
+		for _, loc := range goFileRef.FindAllStringIndex(text, -1) {
+			start, end := loc[0], loc[1]
+			if start > 0 && text[start-1] == '.' {
+				continue // dotted identifier or host
+			}
+			if end+1 < len(text) && text[end] == '.' && isASCIIAlpha(text[end+1]) {
+				continue // domain name such as pkg.go.dev
+			}
+			name := text[start:end]
+			if strings.HasPrefix(slashed, ".github/") && strings.HasSuffix(strings.TrimRight(text[:start], " "), "${{") {
+				continue // GitHub Actions workflow expression
+			}
+			if !goFiles[name] {
+				t.Errorf("%s references unknown Go file %q", path, name)
+			}
+		}
+	}
 	if scanned < 20 {
 		t.Errorf("only %d files were scanned", scanned)
 	}
+}
+
+func isASCIIAlpha(b byte) bool {
+	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z')
 }
 
 // TestNoDependencies keeps the module free of third-party code.
