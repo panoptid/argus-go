@@ -27,6 +27,10 @@ const (
 	maxAbandonedStoreOps = 8
 	// maxRetryAfter is the upper bound of Config.BreakerMaxRetryAfter.
 	maxRetryAfter = 5 * time.Minute
+	// maxRemoteOpenDuration is the longest open period accepted from a shared
+	// store, matching the upper bound of Config.BreakerOpenDuration. A corrupt
+	// far-future OpenUntil is clamped to this ceiling on first observation.
+	maxRemoteOpenDuration = time.Hour
 )
 
 // Routes with a circuit breaker of their own. An outage of one route must not be
@@ -48,7 +52,8 @@ type BreakerState struct {
 	// Failures counts consecutive failures.
 	Failures int
 	// OpenUntil is the end of the current or the last open period. It is zero
-	// when the breaker never opened.
+	// when the breaker never opened. Values more than one hour in the future are
+	// clamped locally so a corrupt store entry cannot disable calls indefinitely.
 	OpenUntil time.Time
 }
 
@@ -184,6 +189,13 @@ type breaker struct {
 	// announced is the OpenUntil of the last open period reported at warning
 	// level, so that skipped calls do not flood the log.
 	announced atomic.Int64
+
+	// clampMu guards clampedRaw and clampedUntil, which cache the local ceiling
+	// for a corrupt far-future OpenUntil read from the shared store so repeated
+	// reads of the same entry do not slide the open window forward.
+	clampMu      sync.Mutex
+	clampedRaw   time.Time
+	clampedUntil time.Time
 }
 
 func newBreaker(route string, cfg Config, local *memoryBreakerStore, shared *sharedBreakerStore, clock Clock, log *logger) *breaker {
@@ -231,9 +243,10 @@ func (b *breaker) admit(ctx context.Context, wait time.Duration) (permit, bool) 
 			remote, err = b.shared.store.Load(ctx, b.key)
 			return err
 		}) == nil {
+			remoteOpenUntil := b.clampRemoteOpenUntil(ctx, now, remote.OpenUntil)
 			state.Failures = max(state.Failures, remote.Failures)
-			if remote.OpenUntil.After(state.OpenUntil) {
-				state.OpenUntil = remote.OpenUntil
+			if remoteOpenUntil.After(state.OpenUntil) {
+				state.OpenUntil = remoteOpenUntil
 			}
 		}
 	}
@@ -252,6 +265,43 @@ func (b *breaker) admit(ctx context.Context, wait time.Duration) (permit, bool) 
 		return permit{}, false
 	}
 	return permit{b: b, probe: true, wait: wait}, true
+}
+
+// clampRemoteOpenUntil bounds an OpenUntil timestamp read from a shared store
+// to maxRemoteOpenDuration from now. When a corrupt far-future timestamp is
+// first observed, its clamped deadline is cached against the raw value so
+// subsequent reads of the same corrupt entry do not slide the open window
+// forward. Observing a different, in-range value (including zero) clears the
+// cache.
+func (b *breaker) clampRemoteOpenUntil(ctx context.Context, now, remoteOpenUntil time.Time) time.Time {
+	maxUntil := now.Add(maxRemoteOpenDuration)
+
+	b.clampMu.Lock()
+	if !b.clampedRaw.IsZero() {
+		if remoteOpenUntil.Equal(b.clampedRaw) {
+			clamped := b.clampedUntil
+			b.clampMu.Unlock()
+			return clamped
+		}
+		if !remoteOpenUntil.After(maxUntil) {
+			b.clampedRaw = time.Time{}
+			b.clampedUntil = time.Time{}
+			b.clampMu.Unlock()
+			return remoteOpenUntil
+		}
+	} else if !remoteOpenUntil.After(maxUntil) {
+		b.clampMu.Unlock()
+		return remoteOpenUntil
+	}
+	b.clampedRaw = remoteOpenUntil.Round(0)
+	b.clampedUntil = maxUntil
+	b.clampMu.Unlock()
+
+	b.log.log(ctx, slog.LevelWarn, "argus: shared breaker store returned a far-future open_until, clamping",
+		slog.String("op", b.route),
+		slog.Duration("max_open_for", maxRemoteOpenDuration),
+		slog.Time("open_until", maxUntil))
+	return maxUntil
 }
 
 // closed reports whether this process sees the breaker closed, without asking a
