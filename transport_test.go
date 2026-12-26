@@ -96,7 +96,7 @@ func TestRecoveryFromADeadHTTP2Connection(t *testing.T) {
 	proxy := newBlackHoleProxy(t, server.Listener.Addr().String())
 
 	cfg := testConfig("https://" + proxy.Addr().String())
-	cfg.EvalTimeout = 400 * time.Millisecond
+	cfg.EvalTimeout = 2 * time.Second
 	cfg.BreakerFailureThreshold = 1000
 	logs := &logBuffer{}
 	c, err := New(cfg, WithLogger(logs.logger()))

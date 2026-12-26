@@ -730,3 +730,332 @@ func TestBreakerStoreIsUsedAgainAfterItRecovers(t *testing.T) {
 		t.Errorf("the recovery must be logged once, got %d: %s", n, a.logs)
 	}
 }
+
+// mutableSharedStore lets tests overwrite or clear a key's state directly,
+// simulating corrupt entries, key expiry, or replacement in an external cache.
+type mutableSharedStore struct {
+	mu      sync.Mutex
+	entries map[string]BreakerState
+}
+
+func newMutableSharedStore() *mutableSharedStore {
+	return &mutableSharedStore{entries: make(map[string]BreakerState)}
+}
+
+func (s *mutableSharedStore) set(key string, state BreakerState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries[key] = state
+}
+
+func (s *mutableSharedStore) delete(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.entries, key)
+}
+
+func (s *mutableSharedStore) Load(_ context.Context, key string) (BreakerState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entries[key], nil
+}
+
+func (s *mutableSharedStore) AddFailure(_ context.Context, key string, _ time.Duration) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.entries[key]
+	st.Failures++
+	s.entries[key] = st
+	return st.Failures, nil
+}
+
+func (s *mutableSharedStore) ClearFailures(_ context.Context, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.entries[key]
+	st.Failures = 0
+	s.entries[key] = st
+	return nil
+}
+
+func (s *mutableSharedStore) Open(_ context.Context, key string, state BreakerState, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.entries[key]
+	st.Failures = state.Failures
+	if state.OpenUntil.After(st.OpenUntil) {
+		st.OpenUntil = state.OpenUntil
+	}
+	s.entries[key] = st
+	return nil
+}
+
+func TestBreakerClampsFarFutureRemoteOpenUntil(t *testing.T) {
+	t.Run("clamps +30d to 1h without sliding and closes cleanly after probe", func(t *testing.T) {
+		clock := newFakeClock()
+		store := &sharedStore{memoryBreakerStore: newMemoryBreakerStore(clock)}
+		f := newFixture(t, allow, nil, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		key := f.breakers[routeEvaluate].key
+		farFuture := clock.Now().Add(30 * 24 * time.Hour)
+		_ = store.Open(context.Background(), key, BreakerState{
+			Failures:  DefaultBreakerFailureThreshold,
+			OpenUntil: farFuture,
+		}, 30*24*time.Hour)
+
+		// First observation clamps to t+1h and opens the breaker.
+		f.expect(t, ReasonBreakerOpen, false)
+		if n := f.logs.count(slog.LevelWarn, "far-future open_until"); n != 1 {
+			t.Errorf("clamp warning count = %d, want 1: %s", n, f.logs)
+		}
+		if n := f.logs.count(slog.LevelWarn, "circuit breaker is open"); n != 1 {
+			t.Errorf("open warning count = %d, want 1: %s", n, f.logs)
+		}
+
+		// Repeated reads at t+30m and t+59m must NOT slide the deadline forward.
+		clock.Advance(30 * time.Minute)
+		f.expect(t, ReasonBreakerOpen, false)
+		f.expect(t, ReasonBreakerOpen, false)
+
+		clock.Advance(29 * time.Minute)
+		f.expect(t, ReasonBreakerOpen, false)
+
+		clock.Advance(59 * time.Second)
+		f.expect(t, ReasonBreakerOpen, false)
+
+		if n := f.logs.count(slog.LevelWarn, "far-future open_until"); n != 1 {
+			t.Errorf("repeated reads of same corrupt entry logged %d clamp warnings, want 1", n)
+		}
+		if n := f.logs.count(slog.LevelWarn, "circuit breaker is open"); n != 1 {
+			t.Errorf("repeated reads of same corrupt entry logged %d open warnings, want 1", n)
+		}
+
+		// Right at t+1h, a single half-open probe is allowed while concurrent calls fail open.
+		arrived, release := make(chan struct{}, 1), make(chan struct{})
+		f.server.respond(func(w http.ResponseWriter, r *http.Request) {
+			arrived <- struct{}{}
+			<-release
+			allow(w, r)
+		})
+		clock.Advance(time.Second)
+
+		probe := make(chan Decision, 1)
+		go func() { probe <- f.evaluate() }()
+		<-arrived
+		f.expect(t, ReasonBreakerOpen, false)
+		close(release)
+		if d := <-probe; d.FailOpen {
+			t.Fatalf("probe failed open: %+v", d)
+		}
+		if n := f.logs.count(slog.LevelInfo, "circuit breaker closed"); n != 1 {
+			t.Errorf("recovery log count = %d, want 1: %s", n, f.logs)
+		}
+
+		// ClearFailures leaves the corrupt OpenUntil in the shared store; the
+		// breaker must remain closed rather than re-clamping for another hour.
+		f.server.respond(allow)
+		f.expect(t, "", true)
+		clock.Advance(time.Minute)
+		f.expect(t, "", true)
+	})
+
+	t.Run("failed probe after clamped expiry reopens for local open duration", func(t *testing.T) {
+		clock := newFakeClock()
+		store := &sharedStore{memoryBreakerStore: newMemoryBreakerStore(clock)}
+		f := newFixture(t, fail, nil, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		key := f.breakers[routeEvaluate].key
+		_ = store.Open(context.Background(), key, BreakerState{
+			Failures:  DefaultBreakerFailureThreshold,
+			OpenUntil: clock.Now().Add(30 * 24 * time.Hour),
+		}, 30*24*time.Hour)
+
+		f.expect(t, ReasonBreakerOpen, false)
+		clock.Advance(maxRemoteOpenDuration)
+		// Probe reaches the still-failing server and re-opens for DefaultBreakerOpenDuration.
+		f.expect(t, "http_503", true)
+		f.expect(t, ReasonBreakerOpen, false)
+
+		clock.Advance(DefaultBreakerOpenDuration - time.Second)
+		f.expect(t, ReasonBreakerOpen, false)
+
+		f.server.respond(allow)
+		clock.Advance(time.Second)
+		f.expect(t, "", true)
+		f.expect(t, "", true)
+	})
+
+	t.Run("clamps +2h to 1h even after raw timestamp enters 1h window", func(t *testing.T) {
+		clock := newFakeClock()
+		store := &sharedStore{memoryBreakerStore: newMemoryBreakerStore(clock)}
+		f := newFixture(t, allow, nil, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		key := f.breakers[routeEvaluate].key
+		_ = store.Open(context.Background(), key, BreakerState{
+			Failures:  DefaultBreakerFailureThreshold,
+			OpenUntil: clock.Now().Add(2 * time.Hour),
+		}, 2*time.Hour)
+
+		f.expect(t, ReasonBreakerOpen, false)
+		clock.Advance(59 * time.Minute)
+		f.expect(t, ReasonBreakerOpen, false)
+
+		// At t+1h, t+2h is now within now+1h, but the cached clamped deadline must still apply.
+		clock.Advance(time.Minute)
+		f.expect(t, "", true)
+		f.expect(t, "", true)
+	})
+
+	t.Run("fresh valid OpenUntil or cleared entry resets clamp cache", func(t *testing.T) {
+		clock := newFakeClock()
+		store := newMutableSharedStore()
+		f := newFixture(t, allow, nil, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		key := f.breakers[routeEvaluate].key
+		corrupt := clock.Now().Add(30 * 24 * time.Hour)
+		store.set(key, BreakerState{Failures: DefaultBreakerFailureThreshold, OpenUntil: corrupt})
+		f.expect(t, ReasonBreakerOpen, false)
+
+		// Store now returns a fresh valid OpenUntil (15s from now); cache clears.
+		clock.Advance(5 * time.Minute)
+		store.set(key, BreakerState{
+			Failures:  DefaultBreakerFailureThreshold,
+			OpenUntil: clock.Now().Add(15 * time.Second),
+		})
+		f.expect(t, ReasonBreakerOpen, false)
+		clock.Advance(15 * time.Second)
+		f.expect(t, "", true)
+
+		// Re-inject corrupt timestamp, then clear/expire the key completely.
+		store.set(key, BreakerState{Failures: DefaultBreakerFailureThreshold, OpenUntil: corrupt})
+		f.expect(t, ReasonBreakerOpen, false)
+		store.delete(key)
+		f.expect(t, "", true)
+
+		// Observing the same corrupt value again after cache clear starts a fresh 1h clamp.
+		clock.Advance(10 * time.Minute)
+		store.set(key, BreakerState{Failures: DefaultBreakerFailureThreshold, OpenUntil: corrupt})
+		f.expect(t, ReasonBreakerOpen, false)
+		clock.Advance(59 * time.Minute)
+		f.expect(t, ReasonBreakerOpen, false)
+		clock.Advance(time.Minute)
+		f.expect(t, "", true)
+	})
+
+	t.Run("different corrupt OpenUntil replaces cached deadline", func(t *testing.T) {
+		clock := newFakeClock()
+		store := newMutableSharedStore()
+		f := newFixture(t, allow, nil, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		key := f.breakers[routeEvaluate].key
+		store.set(key, BreakerState{
+			Failures:  DefaultBreakerFailureThreshold,
+			OpenUntil: clock.Now().Add(30 * 24 * time.Hour),
+		})
+		f.expect(t, ReasonBreakerOpen, false)
+
+		clock.Advance(10 * time.Minute)
+		store.set(key, BreakerState{
+			Failures:  DefaultBreakerFailureThreshold,
+			OpenUntil: clock.Now().Add(60 * 24 * time.Hour),
+		})
+		f.expect(t, ReasonBreakerOpen, false)
+
+		clock.Advance(50 * time.Minute) // t+1h: first clamp would have expired, second has 10m left
+		f.expect(t, ReasonBreakerOpen, false)
+		clock.Advance(10 * time.Minute) // t+1h10m: second clamp expires
+		f.expect(t, "", true)
+		f.expect(t, "", true)
+	})
+
+	t.Run("extreme future year overflowing UnixNano clamps safely", func(t *testing.T) {
+		clock := newFakeClock()
+		store := newMutableSharedStore()
+		f := newFixture(t, allow, nil, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		key := f.breakers[routeEvaluate].key
+		store.set(key, BreakerState{
+			Failures:  DefaultBreakerFailureThreshold,
+			OpenUntil: time.Date(50000, 1, 1, 0, 0, 0, 0, time.UTC),
+		})
+		f.expect(t, ReasonBreakerOpen, false)
+		clock.Advance(30 * time.Minute)
+		f.expect(t, ReasonBreakerOpen, false)
+		clock.Advance(30 * time.Minute)
+		f.expect(t, "", true)
+		f.expect(t, "", true)
+	})
+
+	t.Run("legitimate 1h OpenUntil is not clamped", func(t *testing.T) {
+		clock := newFakeClock()
+		store := newMutableSharedStore()
+		f := newFixture(t, allow, nil, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		key := f.breakers[routeEvaluate].key
+		store.set(key, BreakerState{
+			Failures:  DefaultBreakerFailureThreshold,
+			OpenUntil: clock.Now().Add(maxRemoteOpenDuration),
+		})
+		f.expect(t, ReasonBreakerOpen, false)
+		if n := f.logs.count(slog.LevelWarn, "far-future open_until"); n != 0 {
+			t.Errorf("valid 1h OpenUntil should not trigger clamp warning, got %d", n)
+		}
+		clock.Advance(maxRemoteOpenDuration)
+		f.expect(t, "", true)
+	})
+
+	t.Run("isolates routes and handles concurrent reads safely", func(t *testing.T) {
+		clock := newFakeClock()
+		store := newMutableSharedStore()
+		f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/evaluate":
+				allow(w, r)
+			case "/v1/events":
+				reply(202, acceptedBody)(w, r)
+			default:
+				reply(200, `{"ip":"`+testIP+`"}`)(w, r)
+			}
+		}, nil, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		store.set(f.breakers[routeEvaluate].key, BreakerState{
+			Failures:  DefaultBreakerFailureThreshold,
+			OpenUntil: clock.Now().Add(30 * 24 * time.Hour),
+		})
+
+		f.expect(t, ReasonBreakerOpen, false)
+		if r := f.RecordOTPVerify(context.Background(), testDecisionID); !r.Accepted {
+			t.Fatalf("events route must stay healthy: %+v", r)
+		}
+		if _, err := f.NetIntel(context.Background(), testIP); err != nil {
+			t.Fatalf("netintel route must stay healthy: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		for worker := range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range 30 {
+					if worker == 0 && i%10 == 0 {
+						clock.Advance(30 * time.Minute)
+					}
+					if d := f.evaluate(); !d.Allowed() {
+						t.Errorf("decision = %+v", d)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		clock.Advance(maxRemoteOpenDuration)
+		f.expect(t, "", true)
+	})
+}

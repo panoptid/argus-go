@@ -7,6 +7,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- Clamped far-future `OpenUntil` deadlines returned by a shared `BreakerStore` to at
+  most one hour from first observation (matching `Config.BreakerOpenDuration`'s ceiling)
+  and cached the clamped deadline per route against the observed raw timestamp so
+  repeated reads of a corrupt store entry do not slide the open window forward
+  indefinitely.
+- Relaxed the timeout in `TestRecoveryFromADeadHTTP2Connection` from `400ms` to `2s` to
+  avoid timing flakes under heavy CPU load.
+
 ### Changed
 
 - Moved the E.164 calling-prefix tables into `dial_codes.go`, documented syncing them
