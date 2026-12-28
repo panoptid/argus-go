@@ -9,6 +9,7 @@ git clone https://github.com/panoptid/argus-go.git
 cd argus-go
 go vet ./...
 go test -race -count=1 ./...
+golangci-lint run
 ```
 
 The tests need no network access and no credentials: they run against servers on

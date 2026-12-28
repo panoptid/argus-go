@@ -562,9 +562,14 @@ the table above.
 | `--json` | | Report as JSON (canonical schema v2: `schema_version: 2`, `sdk: "argus-go"`) |
 | `--version` | | Print the version |
 
-With `--json`, `argus-doctor` emits canonical schema v2 (`schema_version`, `sdk`,
-`version`, `base_url`, `ok`, `checks`, and optional `latency_ms` and
+With `--json`, `argus-doctor` emits canonical schema v2 (`schema_version: 2`,
+`sdk: "argus-go"`, `version`, `base_url`, `ok`, `checks`, and optional `latency_ms` and
 `recommended_timeouts_ms`, which are omitted when network checks are skipped or fail).
+Compared to earlier `argus-go` releases, schema v2 is additive on the existing
+`snake_case` keys (adding `schema_version` and `sdk` to match the other PanoptID SDKs;
+only consumers that strictly reject unknown fields need updating). Across SDKs,
+`latency_ms.keep_alive_p95` is optional where only cold connections are measured;
+`argus-go` always includes it when `latency_ms` is present.
 
 The exit status is 0 when no check failed, 1 when one did and 2 on a usage error.
 

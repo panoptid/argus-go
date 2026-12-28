@@ -4,8 +4,10 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -50,14 +52,25 @@ func TestCanonicalFailOpenReasons(t *testing.T) {
 		}
 	}
 
-	// Parse errors.go to ensure no extra or missing Reason constants exist.
+	// Parse the whole package to ensure no extra or missing Reason constants exist.
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "errors.go", nil, 0)
+	paths, err := filepath.Glob("*.go")
 	if err != nil {
-		t.Fatalf("parse errors.go: %v", err)
+		t.Fatal(err)
+	}
+	var decls []ast.Decl
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		decls = append(decls, file.Decls...)
 	}
 	declared := make(map[string]string)
-	for _, decl := range file.Decls {
+	for _, decl := range decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.CONST {
 			continue
@@ -75,14 +88,24 @@ func TestCanonicalFailOpenReasons(t *testing.T) {
 					currentType = ""
 				}
 			}
-			if currentType != "Reason" {
-				continue
-			}
 			for i, name := range vs.Names {
 				if i >= len(vs.Values) {
 					continue
 				}
-				lit, ok := vs.Values[i].(*ast.BasicLit)
+				valExpr := vs.Values[i]
+				isReason := currentType == "Reason"
+				if call, ok := valExpr.(*ast.CallExpr); ok {
+					if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "Reason" {
+						isReason = true
+						if len(call.Args) == 1 {
+							valExpr = call.Args[0]
+						}
+					}
+				}
+				if !isReason {
+					continue
+				}
+				lit, ok := valExpr.(*ast.BasicLit)
 				if !ok || lit.Kind != token.STRING {
 					t.Errorf("Reason constant %s is not a string literal", name.Name)
 					continue
@@ -101,15 +124,15 @@ func TestCanonicalFailOpenReasons(t *testing.T) {
 	for name, val := range declared {
 		gotValues = append(gotValues, val)
 		if want, ok := wantCanonical[name]; !ok {
-			t.Errorf("unexpected Reason constant %s = %q in errors.go", name, val)
+			t.Errorf("unexpected Reason constant %s = %q", name, val)
 		} else if val != want {
-			t.Errorf("errors.go declares %s = %q, want %q", name, val, want)
+			t.Errorf("the package declares %s = %q, want %q", name, val, want)
 		}
 	}
 	for name, want := range wantCanonical {
 		wantValues = append(wantValues, want)
 		if _, ok := declared[name]; !ok {
-			t.Errorf("errors.go is missing canonical Reason constant %s = %q", name, want)
+			t.Errorf("the package is missing canonical Reason constant %s = %q", name, want)
 		}
 	}
 	slices.Sort(gotValues)

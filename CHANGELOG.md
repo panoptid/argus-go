@@ -9,10 +9,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
-- **Breaking (`argus-doctor --json`):** Updated `argus-doctor --json` output to the
-  cross-SDK canonical **schema v2**, adding top-level `schema_version` (`2`) and `sdk`
-  (`"argus-go"`) fields alongside `version`, `base_url`, `ok`, `checks`, and optional
-  `latency_ms` / `recommended_timeouts_ms`.
+- Updated `argus-doctor --json` output to the cross-SDK canonical **schema v2**,
+  standardized across all four PanoptID SDKs (`argus-go`, `argus-ts`, `argus-php`,
+  `argus-dotnet`). For `argus-go`, the change is additive on Go's existing `snake_case`
+  keys (`version`, `base_url`, `ok`, `checks`, and optional `latency_ms` /
+  `recommended_timeouts_ms`): it adds top-level `schema_version` (`2`) and `sdk`
+  (`"argus-go"`) without renaming or removing existing fields (only consumers that
+  strictly reject unknown fields are affected). Across SDKs, `latency_ms.keep_alive_p95`
+  is optional where only cold connections are measured (`argus-go` always emits it when
+  `latency_ms` is present).
 - Aligned `SECURITY.md` with `panoptid/.github/SECURITY.md`: added
   `security@panoptid.online` alongside GitHub Security Advisories, removed the public
   issue fallback, and documented the 48-hour acknowledgement expectation.

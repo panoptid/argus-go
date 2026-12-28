@@ -324,6 +324,21 @@ func TestNoNetworkJSONReport(t *testing.T) {
 	if invalidReport.SchemaVersion != 2 || invalidReport.SDK != "argus-go" || invalidReport.OK || invalidReport.BaseURL != "(invalid)" {
 		t.Errorf("invalid report = %+v", invalidReport)
 	}
+	gotIDs = nil
+	var invalidNetworkCheck *check
+	for i := range invalidReport.Checks {
+		c := &invalidReport.Checks[i]
+		gotIDs = append(gotIDs, c.ID+":"+string(c.Status))
+		if c.ID == "network" {
+			invalidNetworkCheck = c
+		}
+	}
+	if want := []string{"runtime:ok", "hmac:ok", "hmac-secret:info", "config:fail", "network:info"}; !slices.Equal(gotIDs, want) {
+		t.Errorf("invalid report checks = %v, want %v", gotIDs, want)
+	}
+	if invalidNetworkCheck == nil || invalidNetworkCheck.Message != "Network checks skipped (--no-network)." {
+		t.Errorf("invalid report network check = %+v", invalidNetworkCheck)
+	}
 }
 
 func TestUsage(t *testing.T) {

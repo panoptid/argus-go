@@ -55,7 +55,8 @@ what we want to hear about:
 
 Out of scope here: the Argus service itself and the PanoptID websites. Report those
 privately to [security@panoptid.online](mailto:security@panoptid.online) following the
-organization policy in `panoptid/.github/SECURITY.md`.
+organization policy in
+[`panoptid/.github/SECURITY.md`](https://github.com/panoptid/.github/blob/main/SECURITY.md).
 
 ## Your part
 

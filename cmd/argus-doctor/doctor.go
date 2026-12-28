@@ -133,11 +133,12 @@ func (d *doctor) run(ctx context.Context) *report {
 	} else {
 		r.BaseURL = client.Config().BaseURL
 		r.add("config", statusOK, "The endpoint URL is acceptable.")
-		if d.noNetwork {
-			r.add("network", statusInfo, "Network checks skipped (--no-network).")
-		} else {
-			d.checkNetwork(ctx, r, client)
-		}
+	}
+	switch {
+	case d.noNetwork:
+		r.add("network", statusInfo, "Network checks skipped (--no-network).")
+	case err == nil:
+		d.checkNetwork(ctx, r, client)
 	}
 
 	r.OK = !slices.ContainsFunc(r.Checks, func(c check) bool { return c.Status == statusFail })

@@ -4,6 +4,8 @@
 // fail-open: can this host reach Argus, how long do cold and keep-alive requests
 // take from here and which timeouts follow, is the API key accepted, does hashing
 // produce the documented values, and is the clock close enough to the server's.
+// Pass --no-network to validate runtime, hashing, secret hygiene and URL config
+// offline without contacting the endpoint.
 //
 //	ARGUS_API_KEY=... go run github.com/panoptid/argus-go/cmd/argus-doctor@latest
 //
@@ -43,7 +45,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	flags.Usage = func() {
 		_, _ = fmt.Fprint(stderr, "Usage: argus-doctor [options]\n\n"+
 			"Checks reachability, latency, API key, hashing and clock skew, and recommends timeouts.\n"+
-			"Run it on the host that will run your application.\n\nOptions:\n")
+			"Run it on the host that will run your application (pass --no-network for offline checks).\n\nOptions:\n")
 		flags.PrintDefaults()
 	}
 	// Environment values are not used as flag defaults: PrintDefaults would show them.
