@@ -134,8 +134,10 @@ func TestRecordOutcomeAsync(t *testing.T) {
 	in := OutcomeInput{DecisionID: testDecisionID, Type: OutcomeOTPVerify}
 	ctx, cancel := context.WithCancel(context.Background())
 	started := time.Now()
-	if !f.RecordOutcomeAsync(ctx, in) || !f.RecordOutcomeAsync(ctx, in) {
-		t.Fatal("the first two outcomes must be queued")
+	for i := range 2 {
+		if !f.RecordOutcomeAsync(ctx, in) {
+			t.Fatalf("outcome %d must be queued", i+1)
+		}
 	}
 	if f.RecordOutcomeAsync(ctx, in) {
 		t.Error("the limit is not enforced")

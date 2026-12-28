@@ -44,7 +44,7 @@ func get(t *testing.T, client *http.Client, ctx context.Context, url string) (pr
 	if err != nil {
 		return "", reused, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
 	return string(body), reused, err
 }

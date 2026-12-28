@@ -70,10 +70,12 @@ func TestNewEntityHasherRejectsBadInput(t *testing.T) {
 
 func TestHasherDoesNotPrintItsSecret(t *testing.T) {
 	h := mustHasher(t, testHMACSecret, "v1")
+	hexSecret := fmt.Sprintf("%x", testHMACSecret)
+	decimalSecret := strings.Trim(fmt.Sprintf("%d", []byte(testHMACSecret)), "[]")
 	for _, format := range []string{"%v", "%+v", "%#v", "%s", "%x"} {
 		out := fmt.Sprintf(format, h) + fmt.Sprintf(format, *h)
-		if strings.Contains(out, testHMACSecret) || strings.Contains(out, fmt.Sprintf("%x", testHMACSecret)) ||
-			strings.Contains(out, strings.Trim(fmt.Sprint([]byte(testHMACSecret)), "[]")) {
+		if strings.Contains(out, testHMACSecret) || strings.Contains(out, hexSecret) ||
+			strings.Contains(out, decimalSecret) {
 			t.Errorf("%s leaks the secret: %s", format, out)
 		}
 	}
