@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -168,16 +169,160 @@ func TestUnacceptableEndpoint(t *testing.T) {
 	}
 }
 
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func assertSchemaV2Checks(t *testing.T, raw any) {
+	t.Helper()
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		t.Fatalf("checks must be a non-empty array, got %T (%v)", raw, raw)
+	}
+	validStatuses := []string{"ok", "info", "warn", "fail"}
+	for i, item := range items {
+		obj, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("checks[%d] is %T, want object", i, item)
+		}
+		wantKeys := []string{"id", "message", "status"}
+		if got := sortedKeys(obj); !slices.Equal(got, wantKeys) {
+			t.Errorf("checks[%d] keys = %v, want %v", i, got, wantKeys)
+		}
+		if id, ok := obj["id"].(string); !ok || id == "" {
+			t.Errorf("checks[%d].id = %#v, want non-empty string", i, obj["id"])
+		}
+		if st, ok := obj["status"].(string); !ok || !slices.Contains(validStatuses, st) {
+			t.Errorf("checks[%d].status = %#v, want one of %v", i, obj["status"], validStatuses)
+		}
+		if msg, ok := obj["message"].(string); !ok || msg == "" {
+			t.Errorf("checks[%d].message = %#v, want non-empty string", i, obj["message"])
+		}
+	}
+}
+
 func TestJSONReport(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(argusStub))
 	defer server.Close()
 	exit, out, _ := doctorOutput(t, environment("ARGUS_API_KEY", testKey), "--base-url", server.URL, "--samples", "3", "--json")
+
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		t.Fatalf("%v in %s", err, out)
+	}
+	wantTopKeys := []string{"base_url", "checks", "latency_ms", "ok", "recommended_timeouts_ms", "schema_version", "sdk", "version"}
+	if got := sortedKeys(raw); !slices.Equal(got, wantTopKeys) {
+		t.Errorf("top-level keys = %v, want %v", got, wantTopKeys)
+	}
+	assertSchemaV2Checks(t, raw["checks"])
+
+	latObj, ok := raw["latency_ms"].(map[string]any)
+	if !ok {
+		t.Fatalf("latency_ms = %T, want object", raw["latency_ms"])
+	}
+	wantLatKeys := []string{"cold_connect_p95", "cold_total_p95", "keep_alive_p95"}
+	if got := sortedKeys(latObj); !slices.Equal(got, wantLatKeys) {
+		t.Errorf("latency_ms keys = %v, want %v", got, wantLatKeys)
+	}
+
+	recObj, ok := raw["recommended_timeouts_ms"].(map[string]any)
+	if !ok {
+		t.Fatalf("recommended_timeouts_ms = %T, want object", raw["recommended_timeouts_ms"])
+	}
+	wantRecKeys := []string{"connect_timeout", "eval_timeout", "events_timeout"}
+	if got := sortedKeys(recObj); !slices.Equal(got, wantRecKeys) {
+		t.Errorf("recommended_timeouts_ms keys = %v, want %v", got, wantRecKeys)
+	}
+
 	var r report
 	if err := json.Unmarshal([]byte(out), &r); err != nil {
 		t.Fatalf("%v in %s", err, out)
 	}
-	if exit != 0 || !r.OK || r.Version != argus.Version || r.Latency == nil || r.Recommendation == nil || r.Recommendation.Eval != 500 {
+	if exit != 0 || !r.OK || r.SchemaVersion != 2 || r.SDK != "argus-go" || r.Version != argus.Version || r.BaseURL != server.URL ||
+		r.Latency == nil || r.Recommendation == nil || r.Recommendation.Connect != 300 || r.Recommendation.Eval != 500 || r.Recommendation.Events != 1000 {
 		t.Errorf("exit status %d, report %+v", exit, r)
+	}
+}
+
+func TestNoNetworkJSONReport(t *testing.T) {
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		argusStub(w, r)
+	}))
+	defer server.Close()
+	secret := strings.Repeat("s3", 32)
+
+	exit, out, _ := doctorOutput(t, environment("ARGUS_API_KEY", testKey, "ARGUS_HMAC_SECRET", secret),
+		"--base-url", server.URL, "--no-network", "--json")
+	if exit != 0 {
+		t.Fatalf("exit status %d, want 0:\n%s", exit, out)
+	}
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("--no-network made %d HTTP requests, want 0", n)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		t.Fatalf("%v in %s", err, out)
+	}
+	wantTopKeys := []string{"base_url", "checks", "ok", "schema_version", "sdk", "version"}
+	if got := sortedKeys(raw); !slices.Equal(got, wantTopKeys) {
+		t.Errorf("top-level keys = %v, want %v", got, wantTopKeys)
+	}
+	if _, exists := raw["latency_ms"]; exists {
+		t.Error("latency_ms must be omitted when --no-network is set")
+	}
+	if _, exists := raw["recommended_timeouts_ms"]; exists {
+		t.Error("recommended_timeouts_ms must be omitted when --no-network is set")
+	}
+	assertSchemaV2Checks(t, raw["checks"])
+
+	var r report
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatalf("%v in %s", err, out)
+	}
+	if r.SchemaVersion != 2 || r.SDK != "argus-go" || r.Version != argus.Version || r.BaseURL != server.URL || !r.OK {
+		t.Errorf("report = %+v", r)
+	}
+	if r.Latency != nil || r.Recommendation != nil {
+		t.Errorf("expected nil latency and recommendation, got %+v / %+v", r.Latency, r.Recommendation)
+	}
+
+	var gotIDs []string
+	var networkCheck *check
+	for i := range r.Checks {
+		c := &r.Checks[i]
+		gotIDs = append(gotIDs, c.ID)
+		if c.ID == "network" {
+			networkCheck = c
+		}
+	}
+	wantIDs := []string{"runtime", "hmac", "hmac-secret", "config", "network"}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Errorf("check IDs = %v, want %v", gotIDs, wantIDs)
+	}
+	if networkCheck == nil || networkCheck.Status != statusInfo || networkCheck.Message != "Network checks skipped (--no-network)." {
+		t.Errorf("network check = %+v", networkCheck)
+	}
+
+	// Config validation still runs offline when --no-network is set.
+	exit, invalidOut, _ := doctorOutput(t, environment("ARGUS_API_KEY", testKey),
+		"--base-url", "http://example.com", "--no-network", "--json")
+	if exit != 1 {
+		t.Errorf("invalid base URL with --no-network: exit %d, want 1:\n%s", exit, invalidOut)
+	}
+	var invalidReport report
+	if err := json.Unmarshal([]byte(invalidOut), &invalidReport); err != nil {
+		t.Fatalf("%v in %s", err, invalidOut)
+	}
+	if invalidReport.SchemaVersion != 2 || invalidReport.SDK != "argus-go" || invalidReport.OK || invalidReport.BaseURL != "(invalid)" {
+		t.Errorf("invalid report = %+v", invalidReport)
 	}
 }
 
@@ -186,7 +331,7 @@ func TestUsage(t *testing.T) {
 	if exit, out, _ := doctorOutput(t, env, "--version"); exit != 0 || out != "argus-doctor "+argus.Version+"\n" {
 		t.Errorf("--version: %d %q", exit, out)
 	}
-	if exit, _, usage := doctorOutput(t, env, "--help"); exit != 0 || !strings.Contains(usage, "-base-url") {
+	if exit, _, usage := doctorOutput(t, env, "--help"); exit != 0 || !strings.Contains(usage, "-base-url") || !strings.Contains(usage, "-no-network") {
 		t.Errorf("--help: %d %q", exit, usage)
 	}
 	for _, args := range [][]string{{"--nope"}, {"--samples", "many"}, {"https://example.com"}} {

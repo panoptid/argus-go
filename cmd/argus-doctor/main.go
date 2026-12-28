@@ -41,7 +41,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	flags := flag.NewFlagSet("argus-doctor", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {
-		fmt.Fprint(stderr, "Usage: argus-doctor [options]\n\n"+
+		_, _ = fmt.Fprint(stderr, "Usage: argus-doctor [options]\n\n"+
 			"Checks reachability, latency, API key, hashing and clock skew, and recommends timeouts.\n"+
 			"Run it on the host that will run your application.\n\nOptions:\n")
 		flags.PrintDefaults()
@@ -50,6 +50,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	baseURL := flags.String("base-url", "", "Argus endpoint (env ARGUS_BASE_URL, default "+argus.DefaultBaseURL+")")
 	apiKey := flags.String("api-key", "", "API key; prefer the environment variable ARGUS_API_KEY,\ncommand lines are visible to other users of the host")
 	samples := flags.Int("samples", 20, "measured requests per connection mode, 3 to 100")
+	noNetwork := flags.Bool("no-network", false, "skip network reachability, latency, API key and clock checks")
 	asJSON := flags.Bool("json", false, "print the report as JSON")
 	version := flags.Bool("version", false, "print the version and exit")
 	if err := flags.Parse(args); err != nil {
@@ -59,11 +60,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 2
 	}
 	if flags.NArg() > 0 {
-		fmt.Fprintf(stderr, "argus-doctor: unexpected argument %q\n", flags.Arg(0))
+		_, _ = fmt.Fprintf(stderr, "argus-doctor: unexpected argument %q\n", flags.Arg(0))
 		return 2
 	}
 	if *version {
-		fmt.Fprintln(stdout, "argus-doctor "+argus.Version)
+		_, _ = fmt.Fprintln(stdout, "argus-doctor "+argus.Version)
 		return 0
 	}
 
@@ -72,6 +73,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		apiKey:     *apiKey,
 		hmacSecret: getenv("ARGUS_HMAC_SECRET"),
 		samples:    min(max(*samples, 3), 100),
+		noNetwork:  *noNetwork,
 	}
 	if d.baseURL == "" {
 		d.baseURL = env("ARGUS_BASE_URL", argus.DefaultBaseURL)

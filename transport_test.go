@@ -57,7 +57,7 @@ func newBlackHoleProxy(t *testing.T, target string) *blackHoleProxy {
 }
 
 func (p *blackHoleProxy) pipe(to, from net.Conn, frozen *atomic.Bool) {
-	defer to.Close()
+	defer func() { _ = to.Close() }()
 	buffer := make([]byte, 32<<10)
 	for {
 		n, err := from.Read(buffer)

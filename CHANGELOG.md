@@ -7,6 +7,29 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (`argus-doctor --json`):** Updated `argus-doctor --json` output to the
+  cross-SDK canonical **schema v2**, adding top-level `schema_version` (`2`) and `sdk`
+  (`"argus-go"`) fields alongside `version`, `base_url`, `ok`, `checks`, and optional
+  `latency_ms` / `recommended_timeouts_ms`.
+- Aligned `SECURITY.md` with `panoptid/.github/SECURITY.md`: added
+  `security@panoptid.online` alongside GitHub Security Advisories, removed the public
+  issue fallback, and documented the 48-hour acknowledgement expectation.
+
+### Added
+
+- `argus-doctor --no-network` flag to skip network reachability, latency, API key, and
+  clock checks while validating runtime, HMAC test vectors, secret hygiene, and URL
+  configuration offline.
+- `golangci-lint` (including `staticcheck` and `errcheck`) configuration and CI gate,
+  plus canonical fail-open reason and `argus-doctor --json` schema v2 conformance tests.
+
+### Fixed
+
+- Resolved existing `golangci-lint` findings (`errcheck`, `staticcheck` `SA4000` and
+  `QF1010`) across the client, `argus-doctor`, and test suites.
+
 ## [1.4.1] - 2026-12-27
 
 ### Fixed

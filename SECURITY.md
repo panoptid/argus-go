@@ -10,21 +10,34 @@ Security fixes are released as patch versions of the latest minor release.
 
 ## Reporting a vulnerability
 
-Please do **not** open a public issue for a security problem.
+**Please do not report security vulnerabilities through public GitHub issues.**
 
-Report it privately through GitHub: open the
-[Security tab](https://github.com/panoptid/argus-go/security) of this repository and
-choose "Report a vulnerability". If that form is not available to you, open a public
-issue that only asks for a private contact, without any detail of the problem.
+Instead, please report them privately using one of the following channels:
+
+1. **GitHub Security Advisories (preferred):** Open a private vulnerability report on
+   the [Security tab](https://github.com/panoptid/argus-go/security) of this repository
+   under **Security → Advisories → Report a vulnerability**.
+2. **Email:** Send the report to [security@panoptid.online](mailto:security@panoptid.online).
+   This address is reserved for vulnerability reports.
+
+Please do not submit security reports through the pilot request form on panoptid.online.
+
+### What to include
 
 Include, as far as you can:
 
-- the SDK version and the Go version;
-- what an attacker can do and what is needed to do it;
-- a minimal reproduction.
+- the SDK version (or commit SHA) and the Go version;
+- what an attacker can do and what is needed to do it (potential security or privacy
+  impact, e.g., PII exposure, secret leakage, bypass, DoS);
+- steps to reproduce or a minimal reproduction.
 
 Never include a real API key, HMAC secret, phone number or customer data. If a
 credential was exposed, rotate it first.
+
+### Response expectations
+
+- Acknowledgement within **48 hours**
+- Coordinated disclosure once a fix and release are available
 
 ## Scope
 
@@ -40,8 +53,9 @@ what we want to hear about:
 - a way to make a public method panic or block beyond its timeout, turning an Argus
   outage into an outage of the application.
 
-Out of scope here: the Argus service itself and the PanoptID websites. Report those to
-PanoptID through your usual support contact.
+Out of scope here: the Argus service itself and the PanoptID websites. Report those
+privately to [security@panoptid.online](mailto:security@panoptid.online) following the
+organization policy in `panoptid/.github/SECURITY.md`.
 
 ## Your part
 

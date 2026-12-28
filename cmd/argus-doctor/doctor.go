@@ -53,6 +53,8 @@ type check struct {
 }
 
 type report struct {
+	SchemaVersion  int             `json:"schema_version"`
+	SDK            string          `json:"sdk"`
 	Version        string          `json:"version"`
 	BaseURL        string          `json:"base_url"`
 	OK             bool            `json:"ok"`
@@ -80,15 +82,15 @@ func (r *report) add(id string, s status, format string, args ...any) {
 }
 
 func (r *report) print(w io.Writer) {
-	fmt.Fprintf(w, "PanoptID Argus doctor (argus-go %s)\nEndpoint: %s\n\n", r.Version, r.BaseURL)
+	_, _ = fmt.Fprintf(w, "PanoptID Argus doctor (argus-go %s)\nEndpoint: %s\n\n", r.Version, r.BaseURL)
 	labels := map[status]string{statusOK: "[ OK ]", statusInfo: "[INFO]", statusWarn: "[WARN]", statusFail: "[FAIL]"}
 	count := map[status]int{}
 	for _, c := range r.Checks {
 		count[c.Status]++
-		fmt.Fprintf(w, "%s %-12s %s\n", labels[c.Status], c.ID, c.Message)
+		_, _ = fmt.Fprintf(w, "%s %-12s %s\n", labels[c.Status], c.ID, c.Message)
 	}
 	if t := r.Recommendation; t != nil {
-		fmt.Fprintf(w, "\nRecommended timeouts for this host:\n\n"+
+		_, _ = fmt.Fprintf(w, "\nRecommended timeouts for this host:\n\n"+
 			"\targus.Config{\n"+
 			"\t\tConnectTimeout: %d * time.Millisecond,\n"+
 			"\t\tEvalTimeout:    %d * time.Millisecond,\n"+
@@ -99,7 +101,7 @@ func (r *report) print(w io.Writer) {
 	if !r.OK {
 		result = "FAILED"
 	}
-	fmt.Fprintf(w, "\nResult: %s (%d failed, %d warnings)\n", result, count[statusFail], count[statusWarn])
+	_, _ = fmt.Fprintf(w, "\nResult: %s (%d failed, %d warnings)\n", result, count[statusFail], count[statusWarn])
 }
 
 type doctor struct {
@@ -107,12 +109,18 @@ type doctor struct {
 	apiKey     string
 	hmacSecret string
 	samples    int
+	noNetwork  bool
 
 	tlsConfig *tls.Config // for tests
 }
 
 func (d *doctor) run(ctx context.Context) *report {
-	r := &report{Version: argus.Version, BaseURL: d.baseURL}
+	r := &report{
+		SchemaVersion: 2,
+		SDK:           "argus-go",
+		Version:       argus.Version,
+		BaseURL:       d.baseURL,
+	}
 	r.add("runtime", statusOK, "%s %s/%s", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	checkHashing(r)
 	d.checkSecret(r)
@@ -125,7 +133,11 @@ func (d *doctor) run(ctx context.Context) *report {
 	} else {
 		r.BaseURL = client.Config().BaseURL
 		r.add("config", statusOK, "The endpoint URL is acceptable.")
-		d.checkNetwork(ctx, r, client)
+		if d.noNetwork {
+			r.add("network", statusInfo, "Network checks skipped (--no-network).")
+		} else {
+			d.checkNetwork(ctx, r, client)
+		}
 	}
 
 	r.OK = !slices.ContainsFunc(r.Checks, func(c check) bool { return c.Status == statusFail })
@@ -404,7 +416,7 @@ func (d *doctor) probe(ctx context.Context, client *http.Client, baseURL string)
 		}
 		return sample{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20)); err != nil {
 		return sample{}, err
 	}

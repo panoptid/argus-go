@@ -558,8 +558,13 @@ the table above.
 | `--base-url` | `ARGUS_BASE_URL` | Endpoint, default `https://api.panoptid.online` |
 | `--api-key` | `ARGUS_API_KEY` | API key; prefer the environment, command lines are visible to other users |
 | `--samples` | | Measured requests per connection mode, 3 to 100, default 20 |
-| `--json` | | Report as JSON |
+| `--no-network` | | Skip network reachability, latency, API key and clock checks (validates runtime, hashing, secret and URL config offline) |
+| `--json` | | Report as JSON (canonical schema v2: `schema_version: 2`, `sdk: "argus-go"`) |
 | `--version` | | Print the version |
+
+With `--json`, `argus-doctor` emits canonical schema v2 (`schema_version`, `sdk`,
+`version`, `base_url`, `ok`, `checks`, and optional `latency_ms` and
+`recommended_timeouts_ms`, which are omitted when network checks are skipped or fail).
 
 The exit status is 0 when no check failed, 1 when one did and 2 on a usage error.
 
