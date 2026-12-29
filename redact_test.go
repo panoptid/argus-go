@@ -4,9 +4,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	internalredact "github.com/panoptid/argus-go/internal/redact"
 )
 
 func TestRedactorParity(t *testing.T) {
+	if Redacted != internalredact.Redacted {
+		t.Fatalf("Redacted = %q, internal redact.Redacted = %q", Redacted, internalredact.Redacted)
+	}
 	// Prefix-overlapping secrets must be sorted longest-first regardless of argument order.
 	redact := newRedactor("s3cret", "", "s3cret-and-more")
 	redactReverse := newRedactor("s3cret-and-more", "s3cret", "")
@@ -43,6 +49,8 @@ func TestRedactorParity(t *testing.T) {
 		{"percent-encoded plus digits", "%2B6281200000123", "%2B" + Redacted},
 		{"8-plus-4 dashed phone", "call 08120000-0123 now", "call " + Redacted + " now"},
 		{"date followed by phone", "2026-12-20 0812-0000-0123", "2026-12-20 " + Redacted},
+		{"date-shaped phone invalid month/day", "0812-34-56 7890", Redacted},
+		{"underscore date-shaped phone invalid month/day", "_0812-34-56 7890", "_" + Redacted},
 		{"date-like prefix with extra digit", "2026-12-201", Redacted},
 		{"alnum prefix before spaced phone", "id=abc123 0812-0000-0123", "id=abc123 " + Redacted},
 		{"alnum prefix before 8-digit run", "id=abc123-45678901", "id=abc123-" + Redacted},
@@ -164,8 +172,8 @@ func TestRedactorLinearTimeOnHostileInput(t *testing.T) {
 		"(2026-12-11 ",
 		"(01912345-6789-7123-8456-123456789012) ",
 	} {
-		// Verify redactPhoneLike itself is linear on 24 KiB without relying on maxScanBytes.
-		_ = redactPhoneLike("a" + strings.Repeat(unit, (24<<10)/len(unit)))
+		// Verify internalredact.PhoneLike itself is linear on 24 KiB without relying on maxScanBytes.
+		_ = internalredact.PhoneLike("a" + strings.Repeat(unit, (24<<10)/len(unit)))
 		// Verify full redact stays fast even on 900 KiB hostile payloads.
 		_ = redact("a" + strings.Repeat(unit, (900<<10)/len(unit)))
 	}
@@ -180,5 +188,55 @@ func TestRedactorLinearTimeOnHostileInput(t *testing.T) {
 	}
 	if got := redact(prefix + "s3\x1b[31mcret"); got != Redacted {
 		t.Errorf("split secret behind >maxScanBytes ANSI escapes = %q, want %q", got, Redacted)
+	}
+
+	// Invisible control/Cf characters before phones in >8 KiB payloads must not leak.
+	for _, payload := range []string{
+		"tel\x07202-555-0100 " + strings.Repeat("a", maxScanBytes+128),
+		"call\u202a202-555-0100 " + strings.Repeat("a", maxScanBytes+128),
+		strings.Repeat("\x07", maxScanBytes+128) + "tel\x07202-555-0100",
+		strings.Repeat("\u202a", (maxScanBytes/3)+128) + "call\u202a202-555-0100",
+	} {
+		got := redact(payload)
+		if !utf8.ValidString(got) || strings.Contains(got, "202-555-0100") {
+			t.Errorf("invisible char before phone leaked in >8 KiB payload: %q", got)
+		}
+	}
+
+	// Secrets/phones/IPs straddling byte 8192 must not leak when earlier masking shrinks output <256 B.
+	for _, tc := range []struct {
+		name    string
+		payload string
+		tokens  []string
+		leaks   []string
+	}{
+		{
+			name:    "secret straddle",
+			payload: strings.Repeat("1\x07", maxScanBytes-4) + " s3\x07cret",
+			leaks:   []string{"s3c", "s3cr", "s3cret"},
+		},
+		{
+			name:    "phone straddle",
+			payload: strings.Repeat("1\x07", maxScanBytes-4) + " +1202\u202e5550100",
+			leaks:   []string{"+12", "120", "202", "555"},
+		},
+		{
+			name:    "IP straddle",
+			payload: strings.Repeat("1\x07", maxScanBytes-4) + " 203.0.\u202e113.42",
+			tokens:  sensitiveIPTokens("203.0.113.42", "203.0.113.42"),
+			leaks:   []string{"203.", "203.0", "113"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redact(tc.payload, tc.tokens...)
+			if !utf8.ValidString(got) {
+				t.Errorf("invalid UTF-8: %q", got)
+			}
+			for _, leaked := range tc.leaks {
+				if strings.Contains(got, leaked) {
+					t.Errorf("leaked %q in %q", leaked, got)
+				}
+			}
+		})
 	}
 }

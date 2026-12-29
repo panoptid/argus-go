@@ -111,7 +111,9 @@ client.RecordOutcomeAsync(r.Context(), argus.OutcomeInput{
 })
 ```
 
-`RecordOutcomeAsync` returns at once and survives the end of the HTTP request. A report
+`RecordOutcomeAsync` returns at once and survives the end of the HTTP request. When
+`DecisionID` is blank (the normal result of a fail-open decision), it returns `false`
+immediately without consuming a queue slot or counting a dropped outcome. A report
 that fails with a transport error is sent once more after 250 ms while the circuit breaker
 is closed; Argus deduplicates it. Reports that are lost all the same are logged at warning
 level, at most once every ten seconds, and counted: export `client.DroppedOutcomes()` as a
@@ -274,10 +276,13 @@ endpoint. For others, start from the round-trip time:
 
 | Round trip to Argus | `ConnectTimeout` | `EvalTimeout` | `EventsTimeout` |
 |---|---|---|---|
-| under 10 ms | 100 ms | 150 ms | 300 ms |
+| under 10 ms | 100 ms | 150 ms | 1000 ms |
 | 10 to 70 ms (defaults) | 300 ms | 500 ms | 1000 ms |
 | 70 to 150 ms | 400 ms | 600 ms | 1200 ms |
 | 150 to 210 ms | 500 ms | 600 ms | 1200 ms |
+
+`EventsTimeout` stays at `max(1000 ms, 2 * EvalTimeout)` (matching `argus-doctor`'s
+floor) so outcome reports are not lost when an evaluation barely succeeded.
 
 A running service keeps its connection open, so a call costs about one round trip. A new
 connection costs two or three more, for TCP and TLS. At 150 to 210 ms the first request after a
@@ -309,7 +314,7 @@ if errors.Is(decision.Err, argus.ErrBreakerOpen) {
 | `invalid_response` | Not an Argus response | warn | counts as a failure |
 | `rate_limited` | 429 | warn | opens for `Retry-After`, 1 s to `BreakerMaxRetryAfter` |
 | `http_401`, `http_403`, `http_404` | Wrong API key or `BaseURL` | **error**, every time | opens after `BreakerMisconfigurationThreshold` in a row |
-| `http_422` and other 4xx | Request rejected, e.g. the clock is off | error | no effect |
+| `http_422` and other 4xx | Request rejected, e.g. the clock is off | error | resets failure streak and closes a half-open probe (endpoint is reachable; ignored while open) |
 | `breaker_open` | Skipped while the breaker is open | warn, once per period | |
 | `canceled` | Your context ended first | debug or warn | no effect |
 | `invalid_ip`, `invalid_event_type` | Nothing was sent | warn | no effect |

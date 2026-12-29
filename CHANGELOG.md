@@ -7,6 +7,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Extracted the shared log and CLI redactor used by `Client` and `argus-doctor` into
+  `internal/redact` so both stay identical with zero external dependencies.
+- Clarified `README.md` other-4xx circuit breaker wording (resets the failure streak and
+  closes a half-open probe when not open), aligned the `< 10 ms` `EventsTimeout` table
+  entry with `argus-doctor`'s `1000 ms` (`max(1000 ms, 2 * EvalTimeout)`) floor,
+  clarified `EventID` and `IdempotencyKey` unsalted SHA-256 wire-safety replacement
+  GoDoc, and added a test asserting `SECURITY.md` lists the active major version.
+
 ### Fixed
 
 - Ignored in-flight healthy responses (including half-open probes) that finish while a
@@ -19,8 +29,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   format (`Cf`) characters with two-pass masking; masked `arg_*` tokens and formatted or
   7-digit international phone numbers in linear time while preserving ISO timestamps,
   ruleset versions, UUIDs, entity hashes, IPs, ports, and durations.
+- Hardened redaction on payloads exceeding 8 KiB by masking before stripping invisible
+  control/format characters and dropping a safe tail window (`max(64, longestSecret)`) on
+  truncation so invisible characters before phone numbers or secrets, IPs, or phones
+  straddling the 8 KiB scan boundary cannot leak; validated ISO date month (`01`–`12`)
+  and day (`01`–`31`) ranges so date-shaped phone numbers are redacted while real ISO
+  dates remain preserved.
 - Redacted sensitive segments in `argus-doctor` display output (`Endpoint` / JSON
   `base_url`) while continuing to probe the raw configured endpoint URL.
+- Recorded HTTP status codes on `argus-doctor` network probes and emitted `network: warn`
+  instead of `ok` when all probes answer but none return HTTP `2xx` or `401`.
+- Made `Client.RecordOutcomeAsync` reject blank `DecisionID` values synchronously before
+  consuming an async queue slot or spawning a goroutine.
 - Refused HTTP responses exceeding 1 MiB using both `Content-Length` and a `+1` byte read
   sentinel so whitespace-padded oversized JSON responses fail open with `invalid_response`
   while preserving `429` `Retry-After` and `3xx` redirect diagnostics.

@@ -324,3 +324,72 @@ func TestOutcomeSurvivesAClosedKeepAliveConnection(t *testing.T) {
 		t.Errorf("%d requests, want 3 (one replay)", n)
 	}
 }
+
+func TestRecordOutcomeAsyncRejectsBlankDecisionIDWithoutConsumingSlot(t *testing.T) {
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			reply(202, acceptedBody)(w, r)
+		case <-r.Context().Done():
+		}
+	}, func(c *Config) { c.MaxAsyncOutcomes = 1 })
+
+	ctx := context.Background()
+	for _, blank := range []string{"", " ", "\t\r\n"} {
+		if f.RecordOutcomeAsync(ctx, OutcomeInput{DecisionID: blank, Type: OutcomeOTPVerify}) {
+			t.Errorf("RecordOutcomeAsync(%q) = true, want false", blank)
+		}
+	}
+	if got := len(f.asyncSlots); got != 0 {
+		t.Errorf("asyncSlots occupied = %d, want 0", got)
+	}
+	if got := f.DroppedOutcomes(); got != 0 {
+		t.Errorf("DroppedOutcomes = %d, want 0", got)
+	}
+	if got := f.logs.count(slog.LevelWarn, ""); got != 0 {
+		t.Errorf("warning logs = %d, want 0: %s", got, f.logs)
+	}
+
+	// The single queue slot must still be available for a real outcome.
+	if !f.RecordOutcomeAsync(ctx, OutcomeInput{DecisionID: testDecisionID, Type: OutcomeOTPVerify}) {
+		t.Fatal("real outcome was not queued after blank DecisionID calls")
+	}
+	<-arrived
+
+	// While the queue is full, blank DecisionID calls still return false without
+	// logging or incrementing DroppedOutcomes.
+	if f.RecordOutcomeAsync(ctx, OutcomeInput{DecisionID: "   ", Type: OutcomeOTPVerify}) {
+		t.Error("blank DecisionID queued while queue is full")
+	}
+	if got := f.DroppedOutcomes(); got != 0 {
+		t.Errorf("DroppedOutcomes while full = %d, want 0", got)
+	}
+	if got := f.logs.count(slog.LevelWarn, ""); got != 0 {
+		t.Errorf("warning logs while full = %d, want 0: %s", got, f.logs)
+	}
+
+	close(release)
+	if err := f.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if got := f.server.count(); got != 1 {
+		t.Errorf("requests sent = %d, want 1", got)
+	}
+	if got := f.DroppedOutcomes(); got != 0 {
+		t.Errorf("final DroppedOutcomes = %d, want 0", got)
+	}
+}

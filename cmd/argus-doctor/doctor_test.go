@@ -106,6 +106,9 @@ func TestColdAndKeepAliveConnections(t *testing.T) {
 	if warm[0].protocol != "HTTP/2.0 and TLS 1.3" {
 		t.Errorf("protocol = %s", warm[0].protocol)
 	}
+	if cold[0].statusCode != http.StatusOK || warm[0].statusCode != http.StatusOK {
+		t.Errorf("status codes = cold:%d warm:%d, want 200", cold[0].statusCode, warm[0].statusCode)
+	}
 	if cold[0].connect <= 0 || cold[0].connect > cold[0].total {
 		t.Errorf("connect %s, total %s", cold[0].connect, cold[0].total)
 	}
@@ -465,6 +468,23 @@ func TestRedact(t *testing.T) {
 		t.Errorf("doctor hostile redaction took %s, want linear time", elapsed)
 	}
 
+	// Date-shaped phones with invalid month/day must be redacted (matching SDK redactor).
+	for _, tc := range []struct{ in, want string }{
+		{"0812-34-56 7890", argus.Redacted},
+		{"_0812-34-56 7890", "_" + argus.Redacted},
+		{"tel\x07202-555-0100 " + strings.Repeat("a", 9000), "tel" + argus.Redacted + " " + strings.Repeat("a", 300-len("tel"+argus.Redacted+" ")) + "..."},
+	} {
+		if got := d.redact(errors.New(tc.in)); got != tc.want {
+			t.Errorf("redact(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Secret straddling 8 KiB inside an input shrinking below 300 B must not leak.
+	straddle := strings.Repeat("1\x07", (8<<10)-4) + " s3\x07cret"
+	if got := d.redact(errors.New(straddle)); strings.Contains(got, "s3c") {
+		t.Errorf("straddling secret leaked in doctor redact: %q", got)
+	}
+
 	// Negative FP checks: diagnostic metadata must stay intact.
 	for _, preserved := range []string{
 		"dial tcp 127.0.0.1:41234 -> host:8080 after 1500ms",
@@ -563,4 +583,84 @@ func TestCheckClockPicksTheFastestSample(t *testing.T) {
 	if len(r.Checks) != 1 || r.Checks[0].Status != statusOK {
 		t.Errorf("checks = %+v", r.Checks)
 	}
+}
+
+func TestNetworkCheckWarnsWhenNoProbeReturns2xxOr401(t *testing.T) {
+	handle := func(code int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) }
+	}
+	findNetworkCheck := func(t *testing.T, jsonOut string) check {
+		t.Helper()
+		var r report
+		if err := json.Unmarshal([]byte(jsonOut), &r); err != nil {
+			t.Fatalf("%v in %s", err, jsonOut)
+		}
+		for _, c := range r.Checks {
+			if c.ID == "network" {
+				return c
+			}
+		}
+		t.Fatalf("missing network check in %+v", r.Checks)
+		return check{}
+	}
+
+	t.Run("non-2xx/401 responses emit network warn", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			handler http.HandlerFunc
+			wantMsg string
+		}{
+			{"404", handle(http.StatusNotFound), "none returned 2xx/401 (last HTTP 404)"},
+			{"403", handle(http.StatusForbidden), "none returned 2xx/401 (last HTTP 403)"},
+			{"301 redirect", func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "/elsewhere", http.StatusMovedPermanently)
+			}, "none returned 2xx/401 (last HTTP 301)"},
+			{"429", handle(http.StatusTooManyRequests), "none returned 2xx/401 (last HTTP 429)"},
+			{"503", handle(http.StatusServiceUnavailable), "none returned 2xx/401 (last HTTP 503)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(tc.handler)
+				defer server.Close()
+				_, jsonOut, _ := doctorOutput(t, environment("ARGUS_API_KEY", testKey),
+					"--base-url", server.URL, "--samples", "3", "--json")
+				netCheck := findNetworkCheck(t, jsonOut)
+				if netCheck.Status != statusWarn || !strings.Contains(netCheck.Message, tc.wantMsg) {
+					t.Errorf("network check = %+v, want status=warn containing %q", netCheck, tc.wantMsg)
+				}
+			})
+		}
+	})
+
+	t.Run("2xx or 401 probes emit network ok", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			handler http.HandlerFunc
+			args    []string
+		}{
+			{"200 with valid key", argusStub, []string{"--api-key", testKey}},
+			{"401 without key", argusStub, nil},
+			{"401 with wrong key", argusStub, []string{"--api-key", "wrong"}},
+			{"mixed 503 and 200", func() http.HandlerFunc {
+				var n atomic.Int64
+				return func(w http.ResponseWriter, r *http.Request) {
+					if n.Add(1) <= 5 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					argusStub(w, r)
+				}
+			}(), []string{"--api-key", testKey}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(tc.handler)
+				defer server.Close()
+				args := append(slices.Clone(tc.args), "--base-url", server.URL, "--samples", "3", "--json")
+				_, jsonOut, _ := doctorOutput(t, environment(), args...)
+				netCheck := findNetworkCheck(t, jsonOut)
+				if netCheck.Status != statusOK {
+					t.Errorf("network check = %+v, want status=ok", netCheck)
+				}
+			})
+		}
+	})
 }
