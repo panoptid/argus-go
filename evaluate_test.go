@@ -686,3 +686,51 @@ func TestUnreadablePhoneNumbersAreReported(t *testing.T) {
 		t.Errorf("the number is logged: %s", f.logs)
 	}
 }
+
+func TestEvaluateRedactsIPFromProblemAndTransportErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rawIP     string
+		canonical string
+		echo      string
+	}{
+		{"IPv4 problem", "203.0.113.42", "203.0.113.42", "203.0.113.42"},
+		{"IPv6 uppercase problem", "2001:0DB8::0001", "2001:db8::1", "2001:DB8::1"},
+		{"IPv6 raw problem", "2001:0DB8::0001", "2001:db8::1", "2001:0DB8::0001"},
+		{"IPv4-mapped problem", "::ffff:198.51.100.10", "198.51.100.10", "::ffff:198.51.100.10"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, reply(422, fmt.Sprintf(`{"title":"rejected ip %s","status":422}`, tc.echo)), nil)
+			d := f.EvaluateOTPSend(context.Background(), EvaluateInput{IP: tc.rawIP})
+			if !d.FailOpen || d.FailOpenReason != "http_422" {
+				t.Fatalf("decision = %+v", d)
+			}
+			combined := d.Err.Error() + f.logs.String()
+			for _, forbidden := range []string{tc.echo, tc.canonical, tc.rawIP} {
+				if strings.Contains(strings.ToLower(combined), strings.ToLower(forbidden)) {
+					t.Errorf("leaked %q in %s", forbidden, combined)
+				}
+			}
+			if !strings.Contains(d.Err.Error(), Redacted) {
+				t.Errorf("expected %s in %s", Redacted, d.Err.Error())
+			}
+		})
+	}
+
+	t.Run("RoundTripper quotes IP and formatted phone", func(t *testing.T) {
+		rt := roundTripper(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("proxy error for 2001:DB8::1 phone +62 812-0000-0123 token arg_live_12345678")
+		})
+		f := newFixture(t, allow, nil, WithHTTPClient(&http.Client{Transport: rt}))
+		d := f.EvaluateOTPSend(context.Background(), EvaluateInput{IP: "2001:db8::1"})
+		if !d.FailOpen || d.FailOpenReason != ReasonTransportError {
+			t.Fatalf("decision = %+v", d)
+		}
+		combined := d.Err.Error() + f.logs.String()
+		for _, forbidden := range []string{"2001:db8::1", "812-0000-0123", "arg_live_12345678"} {
+			if strings.Contains(strings.ToLower(combined), strings.ToLower(forbidden)) {
+				t.Errorf("leaked %q in %s", forbidden, combined)
+			}
+		}
+	})
+}

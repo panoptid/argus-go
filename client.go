@@ -192,16 +192,17 @@ func (c *Client) disabled() bool { return c == nil || c.cfg.Disabled }
 
 // call is one HTTP exchange with Argus.
 type call struct {
-	op      string // value of Error.Op
-	subject string // event type, for logs
-	method  string
-	path    string
-	header  http.Header
-	body    any // encoded as JSON when not nil
-	timeout time.Duration
-	status  int // expected status
-	out     any // decoded from the response
-	valid   func() bool
+	op              string // value of Error.Op
+	subject         string // event type, for logs
+	method          string
+	path            string
+	header          http.Header
+	body            any // encoded as JSON when not nil
+	timeout         time.Duration
+	status          int // expected status
+	out             any // decoded from the response
+	valid           func() bool
+	sensitiveTokens []string // case-insensitively masked in errors and logs
 }
 
 // guarded performs an authenticated call under the circuit breaker of its route,
@@ -293,14 +294,14 @@ func (c *Client) exchange(parent context.Context, r call) (failure *Error, retry
 	status, header, body, err := c.roundTrip(parent, ctx, r)
 	if err != nil {
 		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
 			err = urlErr.Err // the URL may contain an IP address
 		}
 		reason := ReasonTransportError
 		if callerGaveUp(parent, time.Since(started), r.timeout) {
 			reason = ReasonCanceled
 		}
-		return &Error{Op: r.op, Reason: reason, Err: err, detail: c.log.redact(err.Error())}, 0
+		return &Error{Op: r.op, Reason: reason, Err: err, detail: c.log.redact(err.Error(), r.sensitiveTokens...)}, 0
 	}
 
 	if status == r.status {
@@ -320,7 +321,7 @@ func (c *Client) exchange(parent context.Context, r call) (failure *Error, retry
 	var problem Problem
 	if json.Unmarshal(body, &problem) == nil && problem.Title != "" {
 		failure.Problem = &problem
-		failure.detail = c.log.redact(problem.describe())
+		failure.detail = c.log.redact(problem.describe(), r.sensitiveTokens...)
 	} else if status >= 300 && status < 400 {
 		failure.detail = "redirect refused; check BaseURL"
 	}
@@ -389,9 +390,15 @@ func (c *Client) receive(req *http.Request) (int, http.Header, []byte, error) {
 		return 0, nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if resp.ContentLength > maxResponseBytes {
+		return resp.StatusCode, resp.Header, nil, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return 0, nil, nil, err
+	}
+	if len(body) > maxResponseBytes {
+		return resp.StatusCode, resp.Header, nil, nil
 	}
 	return resp.StatusCode, resp.Header, body, nil
 }

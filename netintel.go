@@ -70,11 +70,12 @@ func (c *Client) NetIntel(ctx context.Context, ip string) (_ *NetIntel, err erro
 		method: http.MethodGet,
 		// The address goes into the path verbatim. Argus does not decode the
 		// segment, so a percent-encoded IPv6 colon would be rejected with 422.
-		path:    "/v1/netintel/" + addr,
-		timeout: c.cfg.NetIntelTimeout,
-		status:  http.StatusOK,
-		out:     &out,
-		valid:   func() bool { return out.IP != "" },
+		path:            "/v1/netintel/" + addr,
+		timeout:         c.cfg.NetIntelTimeout,
+		status:          http.StatusOK,
+		out:             &out,
+		valid:           func() bool { return out.IP != "" },
+		sensitiveTokens: sensitiveIPTokens(addr, ip),
 	}); err != nil {
 		return nil, err
 	}
@@ -190,13 +191,14 @@ func (c *Client) Lookup(ctx context.Context, ip string, opts ...LookupOption) (_
 
 	var out LookupResult
 	failure, _ := c.exchange(ctx, call{
-		op:      op,
-		method:  http.MethodGet,
-		path:    path,
-		timeout: c.cfg.NetIntelTimeout,
-		status:  http.StatusOK,
-		out:     &out,
-		valid:   func() bool { return out.IP != "" },
+		op:              op,
+		method:          http.MethodGet,
+		path:            path,
+		timeout:         c.cfg.NetIntelTimeout,
+		status:          http.StatusOK,
+		out:             &out,
+		valid:           func() bool { return out.IP != "" },
+		sensitiveTokens: sensitiveIPTokens(addr, ip),
 	})
 	if failure != nil {
 		if failure.StatusCode == http.StatusNotFound {

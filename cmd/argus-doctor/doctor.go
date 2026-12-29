@@ -125,20 +125,22 @@ func (d *doctor) run(ctx context.Context) *report {
 	checkHashing(r)
 	d.checkSecret(r)
 
+	var endpoint string
 	client, err := d.sdkClient()
 	if err != nil {
 		// A rejected URL may contain credentials: do not repeat it.
 		r.BaseURL = "(invalid)"
 		r.add("config", statusFail, "%v", err)
 	} else {
-		r.BaseURL = client.Config().BaseURL
+		endpoint = client.Config().BaseURL
+		r.BaseURL = d.redactText(endpoint, 0)
 		r.add("config", statusOK, "The endpoint URL is acceptable.")
 	}
 	switch {
 	case d.noNetwork:
 		r.add("network", statusInfo, "Network checks skipped (--no-network).")
 	case err == nil:
-		d.checkNetwork(ctx, r, client)
+		d.checkNetwork(ctx, r, endpoint, client)
 	}
 
 	r.OK = !slices.ContainsFunc(r.Checks, func(c check) bool { return c.Status == statusFail })
@@ -197,12 +199,12 @@ func (d *doctor) checkSecret(r *report) {
 	}
 }
 
-func (d *doctor) checkNetwork(ctx context.Context, r *report, client *argus.Client) {
-	cold, lastErr := d.measure(ctx, r.BaseURL, true)
+func (d *doctor) checkNetwork(ctx context.Context, r *report, endpoint string, client *argus.Client) {
+	cold, lastErr := d.measure(ctx, endpoint, true)
 	var warm []sample
 	if len(cold) > 0 {
 		var err error
-		if warm, err = d.measure(ctx, r.BaseURL, false); err != nil {
+		if warm, err = d.measure(ctx, endpoint, false); err != nil {
 			lastErr = err
 		}
 	}
@@ -267,26 +269,199 @@ func (d *doctor) checkAPIKey(ctx context.Context, r *report, client *argus.Clien
 }
 
 var (
+	ansiEscapePattern = regexp.MustCompile(
+		`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])` +
+			`|\x9b[0-?]*[ -/]*[@-~]` +
+			`|\x9d[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)`,
+	)
 	bearerPattern     = regexp.MustCompile(`(?i)bearer\s+\S+`)
-	longDigitsPattern = regexp.MustCompile(`\+?[0-9]{8,}`)
+	argTokenPattern   = regexp.MustCompile(`\barg_[A-Za-z0-9_-]{8,}`)
+	longDigitsPattern = regexp.MustCompile(`[0-9]{8,}`)
+	phoneScanPattern  = regexp.MustCompile(
+		`(\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b|\bv[1-9][0-9]*:[0-9a-f]{64}\b)` +
+			`|(\b[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})?\b)?)` +
+			`|(\+[0-9](?:[ \x{00A0}\-\x{2010}-\x{2015}.()]{0,3}[0-9]){6,})` +
+			`|(\(?[0-9](?:[ \x{00A0}\-\x{2010}-\x{2015}()]{0,3}[0-9]){7,})`,
+	)
+	phoneFormattedAnchored = regexp.MustCompile(`^\(?[0-9](?:[ \x{00A0}\-\x{2010}-\x{2015}()]{0,3}[0-9]){7,}`)
+	safeUUIDAnchored       = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b`)
+	safeISODateAnchored    = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})?\b)?`)
 )
 
 // redact makes the text of an error fit for a report that may be shared: the
-// credentials, bearer tokens and long digit runs are masked and the text is made
-// printable.
+// credentials, bearer tokens, arg_* keys and phone-like digit runs are masked
+// and the text is made printable.
 func (d *doctor) redact(err error) string {
 	if err == nil {
 		return "no error"
 	}
-	text := err.Error()
-	for _, secret := range []string{strings.TrimSpace(d.apiKey), d.apiKey, d.hmacSecret} {
-		if secret != "" {
-			text = strings.ReplaceAll(text, secret, argus.Redacted)
+	return d.redactText(err.Error(), 300)
+}
+
+func (d *doctor) redactText(text string, limit int) string {
+	if text == "" {
+		return ""
+	}
+	secrets := make([]string, 0, 3)
+	for _, s := range []string{strings.TrimSpace(d.apiKey), d.apiKey, d.hmacSecret} {
+		if s != "" && !slices.Contains(secrets, s) {
+			secrets = append(secrets, s)
 		}
 	}
-	text = bearerPattern.ReplaceAllString(text, "Bearer "+argus.Redacted)
-	text = longDigitsPattern.ReplaceAllString(text, argus.Redacted)
-	return printable(text, 300)
+	slices.SortFunc(secrets, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	var replacer *strings.Replacer
+	if len(secrets) > 0 {
+		pairs := make([]string, 0, 2*len(secrets))
+		for _, s := range secrets {
+			pairs = append(pairs, s, argus.Redacted)
+		}
+		replacer = strings.NewReplacer(pairs...)
+	}
+	mask := func(s string) string {
+		if replacer != nil {
+			s = replacer.Replace(s)
+		}
+		s = bearerPattern.ReplaceAllString(s, "Bearer "+argus.Redacted)
+		s = argTokenPattern.ReplaceAllString(s, argus.Redacted)
+		return redactPhoneLike(s)
+	}
+	text = mask(text)
+	if sanitized := sanitizeDoctorText(text); sanitized != text {
+		text = mask(sanitized)
+	}
+	if limit > 0 && len(text) > limit {
+		text = strings.ToValidUTF8(text[:limit], "") + "..."
+	}
+	return text
+}
+
+func sanitizeDoctorText(text string) string {
+	if strings.ContainsAny(text, "\x1b\u009b\u009d") {
+		text = ansiEscapePattern.ReplaceAllString(text, "")
+	}
+	text = strings.ToValidUTF8(text, "")
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r == '\v' || r == '\f' || r == '\u0085':
+			return ' '
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			return -1
+		default:
+			return r
+		}
+	}, text)
+}
+
+func redactPhoneLike(text string) string {
+	first := phoneScanPattern.FindStringSubmatchIndex(text)
+	if first == nil {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	pos := 0
+	m := first
+	for {
+		start, end := pos+m[0], pos+m[1]
+		switch {
+		case m[2] >= 0:
+			b.WriteString(text[pos:end])
+			pos = end
+		case m[4] >= 0:
+			if end == len(text) || !isASCIIDigitByte(text[end]) {
+				b.WriteString(text[pos:end])
+				pos = end
+			} else {
+				pos = handleFormattedPhone(text, &b, pos, start, end)
+			}
+		case m[6] >= 0:
+			b.WriteString(text[pos:start])
+			b.WriteString(argus.Redacted)
+			pos = end
+		default:
+			if text[start] == '(' && startsWithSafeToken(text[start+1:]) {
+				b.WriteString(text[pos : start+1])
+				pos = start + 1
+			} else {
+				pos = handleFormattedPhone(text, &b, pos, start, end)
+			}
+		}
+		if pos >= len(text) {
+			break
+		}
+		m = phoneScanPattern.FindStringSubmatchIndex(text[pos:])
+		if m == nil {
+			b.WriteString(text[pos:])
+			break
+		}
+	}
+	return b.String()
+}
+
+func handleFormattedPhone(text string, b *strings.Builder, pos, start, end int) int {
+	if start > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(text[:start])
+		if isPhoneLeftForbidden(prev) {
+			if text[start] == '(' {
+				b.WriteString(text[pos : start+1])
+				return start + 1
+			}
+			next := start
+			for next < len(text) {
+				r, size := utf8.DecodeRuneInString(text[next:])
+				if !isDigitOrDash(r) {
+					break
+				}
+				next += size
+			}
+			if next == start {
+				_, size := utf8.DecodeRuneInString(text[start:])
+				next = start + size
+			}
+			b.WriteString(text[pos:start])
+			b.WriteString(longDigitsPattern.ReplaceAllString(text[start:next], argus.Redacted))
+			return next
+		}
+	}
+	if end < len(text) && isASCIIDigitByte(text[end]) {
+		if ext := phoneFormattedAnchored.FindStringIndex(text[start:]); ext != nil && start+ext[1] > end {
+			end = start + ext[1]
+		}
+	}
+	b.WriteString(text[pos:start])
+	b.WriteString(argus.Redacted)
+	return end
+}
+
+func startsWithSafeToken(s string) bool {
+	if safeUUIDAnchored.MatchString(s) {
+		return true
+	}
+	if loc := safeISODateAnchored.FindStringIndex(s); loc != nil {
+		return loc[1] == len(s) || !isASCIIDigitByte(s[loc[1]])
+	}
+	return false
+}
+
+func isASCIIDigitByte(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isPhoneLeftForbidden(r rune) bool {
+	return (r >= '0' && r <= '9') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= 'a' && r <= 'z') ||
+		r == '-' ||
+		(r >= '\u2010' && r <= '\u2015')
+}
+
+func isDigitOrDash(r rune) bool {
+	return (r >= '0' && r <= '9') || r == '-' || (r >= '\u2010' && r <= '\u2015')
 }
 
 // printable removes control and formatting characters, which could rewrite the

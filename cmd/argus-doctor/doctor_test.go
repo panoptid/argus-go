@@ -421,10 +421,10 @@ func TestServerTextIsMadeHarmless(t *testing.T) {
 }
 
 func TestRedact(t *testing.T) {
-	d := doctor{apiKey: " " + testKey + " ", hmacSecret: "s3cret-s3cret"}
-	err := errors.New("dial tcp: Bearer abc " + testKey + " s3cret-s3cret +12025550100\x1b[2J\r\nend")
+	d := doctor{apiKey: " " + testKey + " ", hmacSecret: "s3cret"}
+	err := errors.New("dial tcp: Bearer abc " + testKey + " s3cret +12025550100 +62 812-0000-0123 +683 1234 arg_live_12345678\x1b[2J\u202e\r\nend")
 	got := d.redact(err)
-	for _, leaked := range []string{testKey, "s3cret", "abc", "12025550100", "\x1b", "\n"} {
+	for _, leaked := range []string{testKey, "s3cret", "abc", "12025550100", "812-0000-0123", "683 1234", "arg_live_12345678", "\x1b", "\u202e", "\n"} {
 		if strings.Contains(got, leaked) {
 			t.Errorf("%q leaked in %q", leaked, got)
 		}
@@ -437,6 +437,95 @@ func TestRedact(t *testing.T) {
 	}
 	if got := d.redact(nil); got != "no error" {
 		t.Errorf("redact(nil) = %q", got)
+	}
+
+	// Overlapping configured secrets must be masked longest-first.
+	dOverlap := doctor{apiKey: "s3cret", hmacSecret: "s3cret-and-more"}
+	if got := dOverlap.redact(errors.New("bad s3cret-and-more")); got != "bad "+argus.Redacted {
+		t.Errorf("overlapping secrets = %q, want %q", got, "bad "+argus.Redacted)
+	}
+
+	// Negative FP checks: diagnostic metadata must stay intact.
+	for _, preserved := range []string{
+		"dial tcp 127.0.0.1:41234 -> host:8080 after 1500ms",
+		"no route to 203.0.113.42:443 or 2001:db8::1",
+		"occurred_at 2026-12-20T12:00:00.000Z ruleset 2026-12-11.1",
+		"decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab",
+	} {
+		if got := d.redact(errors.New(preserved)); got != preserved {
+			t.Errorf("false positive redaction:\n in: %q\ngot: %q", preserved, got)
+		}
+	}
+}
+
+func TestBaseURLRedactedForDisplayOnlyWhileProbingRawEndpoint(t *testing.T) {
+	const secretSegment = "arg_live_1234567890"
+	var rawHits, otherHits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+secretSegment+probePath {
+			otherHits.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		rawHits.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+testKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ip":"8.8.8.8","network":{"asn":64500,"organization":"Example Networks"},"degraded_signals":[]}`)
+	}))
+	defer server.Close()
+
+	rawURL := server.URL + "/" + secretSegment
+	wantRedactedURL := server.URL + "/" + argus.Redacted
+
+	// Text mode: probes must hit the raw endpoint while display output redacts BaseURL.
+	exit, out, _ := doctorOutput(t, environment("ARGUS_API_KEY", testKey), "--base-url", rawURL, "--samples", "3")
+	if exit != 0 {
+		t.Fatalf("text mode exit = %d, want 0:\n%s", exit, out)
+	}
+	if strings.Contains(out, secretSegment) {
+		t.Errorf("secret URL segment leaked in text output:\n%s", out)
+	}
+	if !strings.Contains(out, "Endpoint: "+wantRedactedURL) {
+		t.Errorf("expected redacted endpoint %q in:\n%s", wantRedactedURL, out)
+	}
+	if rawHits.Load() == 0 || otherHits.Load() != 0 {
+		t.Errorf("expected all probes on raw endpoint; rawHits=%d otherHits=%d", rawHits.Load(), otherHits.Load())
+	}
+
+	// JSON mode: base_url is redacted while probes still succeed against the raw endpoint.
+	rawHits.Store(0)
+	otherHits.Store(0)
+	exit, jsonOut, _ := doctorOutput(t, environment("ARGUS_API_KEY", testKey), "--base-url", rawURL, "--samples", "3", "--json")
+	if exit != 0 {
+		t.Fatalf("json mode exit = %d, want 0:\n%s", exit, jsonOut)
+	}
+	if strings.Contains(jsonOut, secretSegment) {
+		t.Errorf("secret URL segment leaked in JSON output:\n%s", jsonOut)
+	}
+	var r report
+	if err := json.Unmarshal([]byte(jsonOut), &r); err != nil {
+		t.Fatalf("%v in %s", err, jsonOut)
+	}
+	if !r.OK || r.BaseURL != wantRedactedURL {
+		t.Errorf("report = %+v, want OK=true BaseURL=%q", r, wantRedactedURL)
+	}
+	if rawHits.Load() == 0 || otherHits.Load() != 0 {
+		t.Errorf("expected all JSON probes on raw endpoint; rawHits=%d otherHits=%d", rawHits.Load(), otherHits.Load())
+	}
+
+	// Unreachable endpoint: failure message must also use the redacted BaseURL.
+	server.Close()
+	exit, failOut, _ := doctorOutput(t, environment("ARGUS_API_KEY", testKey), "--base-url", rawURL, "--samples", "3")
+	if exit != 1 {
+		t.Fatalf("unreachable exit = %d, want 1:\n%s", exit, failOut)
+	}
+	if strings.Contains(failOut, secretSegment) {
+		t.Errorf("secret URL segment leaked in unreachable output:\n%s", failOut)
+	}
+	if !strings.Contains(failOut, "No usable answer from "+wantRedactedURL) {
+		t.Errorf("expected redacted BaseURL in network failure:\n%s", failOut)
 	}
 }
 

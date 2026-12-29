@@ -141,6 +141,25 @@ func (s *memoryBreakerStore) ClearFailures(_ context.Context, key string) error 
 	return nil
 }
 
+// clearFailuresIfClosed zeroes Failures unless the breaker is currently open,
+// reporting whether the failures were cleared.
+func (s *memoryBreakerStore) clearFailuresIfClosed(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.clock.Now()
+	entry := s.entries[key]
+	if !now.Before(entry.expires) {
+		return true
+	}
+	if now.Before(entry.state.OpenUntil) {
+		return false
+	}
+	entry.state.Failures = 0
+	s.entries[key] = entry
+	return true
+}
+
 func (s *memoryBreakerStore) Open(_ context.Context, key string, next BreakerState, ttl time.Duration) error {
 	s.open(key, next, ttl)
 	return nil
@@ -314,8 +333,17 @@ func (b *breaker) closed() bool {
 // succeeded records that the endpoint is healthy.
 func (p permit) succeeded(ctx context.Context) {
 	b := p.b
+	// An in-flight call (including a half-open probe) that finishes after
+	// another call has already opened the breaker must not clear the failure
+	// streak or announce recovery while the open window is active.
+	if st, _ := b.local.Load(ctx, b.key); b.clock.Now().Before(st.OpenUntil) {
+		return
+	}
 	if p.probe || b.dirty.Swap(false) {
-		_ = b.local.ClearFailures(ctx, b.key)
+		if !b.local.clearFailuresIfClosed(b.key) {
+			b.dirty.Store(true)
+			return
+		}
 		_ = b.local.ClearFailures(ctx, b.rejectionsKey())
 		if b.shared != nil {
 			_ = b.shared.run(ctx, p.wait, func(ctx context.Context) error {

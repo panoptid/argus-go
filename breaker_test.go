@@ -1059,3 +1059,162 @@ func TestBreakerClampsFarFutureRemoteOpenUntil(t *testing.T) {
 		f.expect(t, "", true)
 	})
 }
+
+func TestBreakerInFlightSuccessWhileOpenDoesNotClearFailures(t *testing.T) {
+	t.Run("regular in-flight 200 while open keeps breaker half-open after expiry", func(t *testing.T) {
+		clock := newFakeClock()
+		store := &sharedStore{memoryBreakerStore: newMemoryBreakerStore(clock)}
+		f := newFixture(t, fail, func(c *Config) {
+			c.BreakerFailureThreshold = 3
+		}, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		arrived, release := make(chan struct{}), make(chan struct{})
+		f.server.respond(func(w http.ResponseWriter, r *http.Request) {
+			close(arrived)
+			<-release
+			allow(w, r)
+		})
+		inFlight := make(chan Decision, 1)
+		go func() { inFlight <- f.evaluate() }()
+		<-arrived
+
+		// Threshold consecutive failures open the breaker while inFlight is still running.
+		f.server.respond(fail)
+		for range 3 {
+			f.expect(t, "http_503", true)
+		}
+		f.expect(t, ReasonBreakerOpen, false)
+		clearsBefore := store.clears.Load()
+
+		// The in-flight 200 arrives while the breaker is open: it must not clear failures.
+		close(release)
+		if d := <-inFlight; d.FailOpen {
+			t.Fatalf("in-flight call failed open: %+v", d)
+		}
+		if got := store.clears.Load(); got != clearsBefore {
+			t.Errorf("shared store ClearFailures called %d times while open, want 0", got-clearsBefore)
+		}
+		f.expect(t, ReasonBreakerOpen, false)
+
+		// When openUntil expires, the breaker must be half-open (only 1 probe allowed).
+		probeArrived, probeRelease := make(chan struct{}, 1), make(chan struct{})
+		f.server.respond(func(w http.ResponseWriter, r *http.Request) {
+			probeArrived <- struct{}{}
+			<-probeRelease
+			fail(w, r)
+		})
+		clock.Advance(DefaultBreakerOpenDuration)
+
+		probe := make(chan Decision, 1)
+		go func() { probe <- f.evaluate() }()
+		<-probeArrived
+		for range 5 {
+			f.expect(t, ReasonBreakerOpen, false)
+		}
+
+		// A failing probe immediately re-opens the breaker rather than needing threshold failures.
+		close(probeRelease)
+		if d := <-probe; d.FailOpenReason != "http_503" {
+			t.Fatalf("probe decision = %+v, want http_503", d)
+		}
+		f.expect(t, ReasonBreakerOpen, false)
+
+		// After the next open window, a healthy probe closes the breaker cleanly.
+		f.server.respond(allow)
+		clock.Advance(DefaultBreakerOpenDuration)
+		f.expect(t, "", true)
+		f.expect(t, "", true)
+	})
+
+	t.Run("half-open probe in flight while concurrent 429 re-opens breaker", func(t *testing.T) {
+		clock := newFakeClock()
+		store := &sharedStore{memoryBreakerStore: newMemoryBreakerStore(clock)}
+		f := newFixture(t, fail, func(c *Config) {
+			c.BreakerFailureThreshold = 3
+		}, WithBreakerStore(store), WithClock(clock))
+		f.clock = clock
+
+		// Start a regular request while closed; it will later return 429 with Retry-After: 25.
+		rateLimitArrived, rateLimitRelease := make(chan struct{}), make(chan struct{})
+		f.server.respond(func(w http.ResponseWriter, r *http.Request) {
+			close(rateLimitArrived)
+			<-rateLimitRelease
+			reply(429, ``, "Retry-After", "25")(w, r)
+		})
+		inFlight429 := make(chan Decision, 1)
+		go func() { inFlight429 <- f.evaluate() }()
+		<-rateLimitArrived
+
+		// Open the breaker with 3 consecutive 503s.
+		f.server.respond(fail)
+		for range 3 {
+			f.expect(t, "http_503", true)
+		}
+		f.expect(t, ReasonBreakerOpen, false)
+
+		// Advance past the initial open window and start a half-open probe.
+		probeArrived, probeRelease := make(chan struct{}, 1), make(chan struct{})
+		f.server.respond(func(w http.ResponseWriter, r *http.Request) {
+			probeArrived <- struct{}{}
+			<-probeRelease
+			allow(w, r)
+		})
+		clock.Advance(DefaultBreakerOpenDuration)
+
+		probe := make(chan Decision, 1)
+		go func() { probe <- f.evaluate() }()
+		<-probeArrived
+
+		// Concurrent 429 arrives and re-opens the breaker for 25s while the probe is still in flight.
+		close(rateLimitRelease)
+		if d := <-inFlight429; d.FailOpenReason != ReasonRateLimited {
+			t.Fatalf("429 decision = %+v, want rate_limited", d)
+		}
+		clearsBefore := store.clears.Load()
+
+		// Now the half-open probe finishes with 200 OK: it must NOT clear failures or log recovery.
+		close(probeRelease)
+		if d := <-probe; d.FailOpen {
+			t.Fatalf("probe decision = %+v, want allow", d)
+		}
+		if got := store.clears.Load(); got != clearsBefore {
+			t.Errorf("shared store ClearFailures called %d times while open, want 0", got-clearsBefore)
+		}
+		if n := f.logs.count(slog.LevelInfo, "circuit breaker closed"); n != 0 {
+			t.Errorf("recovery logged prematurely while open: %s", f.logs)
+		}
+
+		// Breaker must remain open for the entire 25s Retry-After window.
+		f.expect(t, ReasonBreakerOpen, false)
+		clock.Advance(25*time.Second - time.Millisecond)
+		f.expect(t, ReasonBreakerOpen, false)
+
+		// Once Retry-After expires, exactly one half-open probe is admitted.
+		nextProbeArrived, nextProbeRelease := make(chan struct{}, 1), make(chan struct{})
+		f.server.respond(func(w http.ResponseWriter, r *http.Request) {
+			nextProbeArrived <- struct{}{}
+			<-nextProbeRelease
+			allow(w, r)
+		})
+		clock.Advance(time.Millisecond)
+
+		nextProbe := make(chan Decision, 1)
+		go func() { nextProbe <- f.evaluate() }()
+		<-nextProbeArrived
+		for range 5 {
+			f.expect(t, ReasonBreakerOpen, false)
+		}
+
+		close(nextProbeRelease)
+		if d := <-nextProbe; d.FailOpen {
+			t.Fatalf("post-Retry-After probe failed open: %+v", d)
+		}
+		if n := f.logs.count(slog.LevelInfo, "circuit breaker closed"); n != 1 {
+			t.Errorf("recovery log count = %d, want 1: %s", n, f.logs)
+		}
+
+		f.server.respond(allow)
+		f.expect(t, "", true)
+	})
+}
