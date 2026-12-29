@@ -23,6 +23,12 @@ func TestRedactorParity(t *testing.T) {
 		{"arg token standalone", "key arg_live_12345678 failed", "key " + Redacted + " failed"},
 		{"arg token in URL path", "GET https://api.example.com/arg_test_abcd-1234_xy/v1", "GET https://api.example.com/" + Redacted + "/v1"},
 		{"arg token in query", "token=arg_live_abcdefgh12345678&ok=1", "token=" + Redacted + "&ok=1"},
+		{"arg token after underscore", "prefix_arg_live_0123456789abcdef", "prefix_" + Redacted},
+		{"arg token after underscore alpha", "prefix_arg_live_abcdefgh", "prefix_" + Redacted},
+		{"arg token after percent-encoded space", "Bearer%20arg_live_0123456789abcdef", "Bearer%20" + Redacted},
+		{"arg token after percent-encoded equals", "token%3Darg_live_0123456789abcdef", "token%3D" + Redacted},
+		{"phone after underscore", "x_0812-0000-0123", "x_" + Redacted},
+		{"date-like with extra digit after underscore", "ruleset_2026-12-201", "ruleset_" + Redacted},
 		{"E164 plain", "call +12025550100 now", "call " + Redacted + " now"},
 		{"formatted intl dashes", "call +62 812-0000-0123 now", "call " + Redacted + " now"},
 		{"formatted intl dots", "call +62.812.0000.0123 now", "call " + Redacted + " now"},
@@ -81,16 +87,19 @@ func TestRedactorNegativeFalsePositives(t *testing.T) {
 		"at 2026-12-20 12:00:00 UTC",
 		"wrapped (2026-12-20T12:00:00Z)",
 		"ruleset_version 2026-12-11.1",
+		"ruleset_2026-12-11.1",
+		"snapshot_2026-12-20T12:00:00Z",
 		"wrapped (2026-12-11.1)",
 		"decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab",
+		"decision_019b1234-5678-7abc-8def-012345678901",
 		"numeric uuid 01912345-6789-7123-8456-123456789012",
 		"wrapped uuid (01912345-6789-7123-8456-123456789012)",
 		"hash v1:06bf8ce17689765d9dde5877a7900c0b3206b4eec711bcad1ed93447e68e0ac5",
+		"hash_v1:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef_ok",
 		"numeric hash v1:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
 		"1048576 bytes in 00:00:10.5",
 		"argus-go/1.5.0",
 		"UTC+05:30",
-		"bad_arg_validation",
 		"arg_short",
 	}
 	for _, text := range preserved {
@@ -147,9 +156,29 @@ func TestRedactorLinearTimeOnHostileInput(t *testing.T) {
 	for _, unit := range []string{"\u009d", "\u009b", "\x1b]", "\x1b[", "\x1bP"} {
 		_ = redact(strings.Repeat(unit, 30_000))
 	}
-	_ = redact("a" + strings.Repeat("1-", 20_000))
-	_ = redact("a" + strings.Repeat("1 ", 20_000))
+	for _, unit := range []string{
+		"-1 ",
+		"1 -",
+		"1-",
+		"1 ",
+		"(2026-12-11 ",
+		"(01912345-6789-7123-8456-123456789012) ",
+	} {
+		// Verify redactPhoneLike itself is linear on 24 KiB without relying on maxScanBytes.
+		_ = redactPhoneLike("a" + strings.Repeat(unit, (24<<10)/len(unit)))
+		// Verify full redact stays fast even on 900 KiB hostile payloads.
+		_ = redact("a" + strings.Repeat(unit, (900<<10)/len(unit)))
+	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("hostile redaction took %s, want linear time", elapsed)
+	}
+
+	// Leading ANSI escapes longer than maxScanBytes must not hide a trailing phone or secret.
+	prefix := strings.Repeat("\x1b[31m", (maxScanBytes/5)+50)
+	if got := redact(prefix + "+12025550100"); got != Redacted {
+		t.Errorf("phone behind >maxScanBytes ANSI escapes = %q, want %q", got, Redacted)
+	}
+	if got := redact(prefix + "s3\x1b[31mcret"); got != Redacted {
+		t.Errorf("split secret behind >maxScanBytes ANSI escapes = %q, want %q", got, Redacted)
 	}
 }

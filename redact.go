@@ -10,7 +10,12 @@ import (
 	"unicode/utf8"
 )
 
-const maxDetailBytes = 256
+const (
+	maxDetailBytes = 256
+	// maxScanBytes bounds how much sanitized text is scanned by the masking
+	// passes so even a 1 MiB hostile error payload stays well within timeouts.
+	maxScanBytes = 8 << 10
+)
 
 var (
 	// ansiEscapePattern matches ANSI/VT escape sequences: 7-bit/8-bit CSI, OSC,
@@ -20,26 +25,8 @@ var (
 			`|\x9b[0-?]*[ -/]*[@-~]` +
 			`|\x9d[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)`,
 	)
-	bearerPattern     = regexp.MustCompile(`(?i)bearer\s+\S+`)
-	argTokenPattern   = regexp.MustCompile(`\barg_[A-Za-z0-9_-]{8,}`)
-	longDigitsPattern = regexp.MustCompile(`[0-9]{8,}`)
-
-	// phoneScanPattern combines keep-first structured tokens with phone-like
-	// patterns in a single linear-time RE2 pass:
-	//   1. UUID or versioned entity hash (kept intact)
-	//   2. ISO 8601 date or timestamp (kept unless followed by an ASCII digit)
-	//   3. '+' and at least seven digits separated by spaces, dashes, dots or parens
-	//   4. at least eight digits separated by spaces, dashes or parens (masked unless
-	//      preceded by [0-9A-Za-z\-\u2010-\u2015])
-	phoneScanPattern = regexp.MustCompile(
-		`(\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b|\bv[1-9][0-9]*:[0-9a-f]{64}\b)` +
-			`|(\b[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})?\b)?)` +
-			`|(\+[0-9](?:[ \x{00A0}\-\x{2010}-\x{2015}.()]{0,3}[0-9]){6,})` +
-			`|(\(?[0-9](?:[ \x{00A0}\-\x{2010}-\x{2015}()]{0,3}[0-9]){7,})`,
-	)
-	phoneFormattedAnchored = regexp.MustCompile(`^\(?[0-9](?:[ \x{00A0}\-\x{2010}-\x{2015}()]{0,3}[0-9]){7,}`)
-	safeUUIDAnchored       = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b`)
-	safeISODateAnchored    = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})?\b)?`)
+	bearerPattern   = regexp.MustCompile(`(?i)bearer\s+\S+`)
+	argTokenPattern = regexp.MustCompile(`arg_[A-Za-z0-9_-]{8,}`)
 )
 
 // newRedactor returns a function that makes third-party text (transport errors,
@@ -74,13 +61,17 @@ func newRedactor(secrets ...string) func(string, ...string) string {
 		replacer = strings.NewReplacer(pairs...)
 	}
 
-	mask := func(text string, extraCI []string) string {
+	exactMask := func(text string, extraCI []string) string {
 		if replacer != nil {
 			text = replacer.Replace(text)
 		}
 		for _, token := range extraCI {
 			text = replaceIgnoreCaseLower(text, token, Redacted)
 		}
+		return text
+	}
+
+	patternMask := func(text string) string {
 		text = bearerPattern.ReplaceAllString(text, "Bearer "+Redacted)
 		text = argTokenPattern.ReplaceAllString(text, Redacted)
 		return redactPhoneLike(text)
@@ -91,12 +82,24 @@ func newRedactor(secrets ...string) func(string, ...string) string {
 			return ""
 		}
 		ci := normalizeExtraCI(extraCI)
-		text = mask(text, ci)
+		if len(text) > maxScanBytes {
+			text = exactMask(text, ci)
+			sanitized, truncated := sanitizeLogTextLimit(text, maxScanBytes)
+			text = patternMask(exactMask(sanitized, ci))
+			if len(text) > maxDetailBytes {
+				return strings.ToValidUTF8(text[:maxDetailBytes], "") + "..."
+			}
+			if truncated {
+				return text + "..."
+			}
+			return text
+		}
+		text = patternMask(exactMask(text, ci))
 		// Strip terminal escapes, control characters, and Unicode format
 		// characters so a secret, IP, or number split by a tab, line feed, ANSI
 		// escape, or Bidi override is still caught.
-		if sanitized := sanitizeLogText(text); sanitized != text {
-			text = mask(sanitized, ci)
+		if sanitized, _ := sanitizeLogTextLimit(text, 0); sanitized != text {
+			text = patternMask(exactMask(sanitized, ci))
 		}
 		if len(text) > maxDetailBytes {
 			text = strings.ToValidUTF8(text[:maxDetailBytes], "") + "..."
@@ -105,24 +108,80 @@ func newRedactor(secrets ...string) func(string, ...string) string {
 	}
 }
 
-// sanitizeLogText strips ANSI/VT escape sequences, non-whitespace control
-// characters, and Unicode format characters (Cf, including Bidi overrides).
-// Whitespace control characters are replaced with ASCII spaces.
-func sanitizeLogText(text string) string {
+// sanitizeLogTextLimit strips ANSI/VT escape sequences, non-whitespace control
+// characters, invalid UTF-8, and Unicode format characters (Cf, including Bidi
+// overrides). Whitespace control characters are replaced with ASCII spaces.
+// When maxOut > 0, scanning stops once maxOut bytes of sanitized output have
+// been collected, reporting truncated = true if input remained.
+func sanitizeLogTextLimit(text string, maxOut int) (string, bool) {
 	if strings.ContainsAny(text, "\x1b\u009b\u009d") {
 		text = ansiEscapePattern.ReplaceAllString(text, "")
 	}
-	text = strings.ToValidUTF8(text, "")
-	return strings.Map(func(r rune) rune {
-		switch {
-		case r == '\r' || r == '\n' || r == '\t' || r == '\v' || r == '\f' || r == '\u0085':
-			return ' '
-		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
-			return -1
-		default:
-			return r
+	var b strings.Builder
+	dirty := false
+	capHint := len(text)
+	if maxOut > 0 && capHint > maxOut {
+		capHint = maxOut
+	}
+	initBuilder := func(i int) {
+		if !dirty {
+			b.Grow(capHint)
+			b.WriteString(text[:i])
+			dirty = true
 		}
-	}, text)
+	}
+	for i := 0; i < len(text); {
+		if maxOut > 0 {
+			written := i
+			if dirty {
+				written = b.Len()
+			}
+			if written >= maxOut {
+				if !dirty {
+					return text[:i], true
+				}
+				return b.String(), true
+			}
+		}
+		c := text[i]
+		if c < utf8.RuneSelf {
+			switch {
+			case c >= 0x20 && c != 0x7f:
+				if dirty {
+					b.WriteByte(c)
+				}
+			case c == '\r' || c == '\n' || c == '\t' || c == '\v' || c == '\f':
+				initBuilder(i)
+				b.WriteByte(' ')
+			default:
+				initBuilder(i)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			initBuilder(i)
+			i++
+			continue
+		}
+		switch {
+		case r == '\u0085':
+			initBuilder(i)
+			b.WriteByte(' ')
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			initBuilder(i)
+		default:
+			if dirty {
+				b.WriteString(text[i : i+size])
+			}
+		}
+		i += size
+	}
+	if !dirty {
+		return text, false
+	}
+	return b.String(), false
 }
 
 func normalizeExtraCI(tokens []string) []string {
@@ -207,124 +266,280 @@ func sensitiveIPTokens(canonical, raw string) []string {
 	return tokens
 }
 
+// redactPhoneLike masks phone-like digit runs in a single linear-time pass
+// while preserving UUIDs, versioned entity hashes, ISO 8601 dates/timestamps,
+// IP addresses, ports, and durations:
+//   - '+' and at least 7 digits separated by spaces, dashes, dots, or parens
+//   - any uninterrupted run of at least 8 digits
+//   - at least 8 digits separated by spaces, dashes, or parens when not
+//     preceded by [0-9A-Za-z\-\u2010-\u2015]
 func redactPhoneLike(text string) string {
-	first := phoneScanPattern.FindStringSubmatchIndex(text)
-	if first == nil {
+	var b strings.Builder
+	lastWrite := 0
+	changed := false
+	emitRedacted := func(start, end int) {
+		if !changed {
+			b.Grow(len(text))
+			changed = true
+		}
+		b.WriteString(text[lastWrite:start])
+		b.WriteString(Redacted)
+		lastWrite = end
+	}
+
+	for i := 0; i < len(text); {
+		c := text[i]
+
+		// Keep-first structured tokens when starting on a non-alphanumeric boundary
+		// (including '_' so ruleset_2026-12-11.1 and decision_<uuid> stay intact).
+		if i == 0 || !isASCIIAlnumByte(text[i-1]) {
+			if c == 'v' {
+				if end := matchEntityHash(text, i); end > 0 {
+					i = end
+					continue
+				}
+			}
+			if isHexByte(c) {
+				if end := matchUUID(text, i); end > 0 {
+					i = end
+					continue
+				}
+			}
+			if isASCIIDigitByte(c) {
+				if end := matchISODateTime(text, i); end > 0 {
+					i = end
+					continue
+				}
+			}
+		}
+
+		// Branch 1: '+' and at least 7 digits (dots allowed).
+		if c == '+' {
+			if i+1 < len(text) && isASCIIDigitByte(text[i+1]) {
+				if end, digits := scanPhoneRun(text, i+2, true); 1+digits >= 7 {
+					emitRedacted(i, end)
+					i = end
+					continue
+				}
+			}
+			i++
+			continue
+		}
+
+		// Branch 3 starting with '(': e.g. "(202) 555-0100".
+		if c == '(' {
+			if i+1 < len(text) && isASCIIDigitByte(text[i+1]) {
+				// Preserve '(' wrapping a UUID or ISO date/timestamp.
+				if matchUUID(text, i+1) > 0 || matchISODateTime(text, i+1) > 0 {
+					i++
+					continue
+				}
+				if !hasForbiddenPhoneLeft(text, i) {
+					if end, digits := scanPhoneRun(text, i+2, false); 1+digits >= 8 {
+						emitRedacted(i, end)
+						i = end
+						continue
+					}
+				}
+			}
+			i++
+			continue
+		}
+
+		// Branch 2 ([0-9]{8,}) and Branch 3 (formatted >=8 digits).
+		if isASCIIDigitByte(c) {
+			if hasForbiddenPhoneLeft(text, i) {
+				j := i + 1
+				for j < len(text) && isASCIIDigitByte(text[j]) {
+					j++
+				}
+				if j-i >= 8 {
+					emitRedacted(i, j)
+				}
+				i = j
+				continue
+			}
+			if end, digits := scanPhoneRun(text, i+1, false); 1+digits >= 8 {
+				emitRedacted(i, end)
+				i = end
+				continue
+			}
+			// Fewer than 8 digits in this formatted run; skip contiguous leading
+			// digits (each has a digit on its left and cannot start a new run).
+			j := i + 1
+			for j < len(text) && isASCIIDigitByte(text[j]) {
+				j++
+			}
+			i = j
+			continue
+		}
+
+		i++
+	}
+
+	if !changed {
 		return text
 	}
-	var b strings.Builder
-	b.Grow(len(text))
-	pos := 0
-	m := first
-	for {
-		start, end := pos+m[0], pos+m[1]
-		switch {
-		case m[2] >= 0:
-			// Group 1: UUID or versioned entity hash — keep intact.
-			b.WriteString(text[pos:end])
-			pos = end
-
-		case m[4] >= 0:
-			// Group 2: ISO 8601 date/datetime — keep unless followed by a digit.
-			if end == len(text) || !isASCIIDigitByte(text[end]) {
-				b.WriteString(text[pos:end])
-				pos = end
-			} else {
-				pos = handleFormattedPhone(text, &b, pos, start, end)
-			}
-
-		case m[6] >= 0:
-			// Group 3: '+' and >=7 digits — always redact.
-			b.WriteString(text[pos:start])
-			b.WriteString(Redacted)
-			pos = end
-
-		default:
-			// Group 4: >=8 digits separated by spaces/dashes/parens.
-			// If a leading '(' wraps a UUID or ISO date, keep '(' and let the
-			// next iteration preserve the safe token.
-			if text[start] == '(' && startsWithSafeToken(text[start+1:]) {
-				b.WriteString(text[pos : start+1])
-				pos = start + 1
-			} else {
-				pos = handleFormattedPhone(text, &b, pos, start, end)
-			}
-		}
-
-		if pos >= len(text) {
-			break
-		}
-		m = phoneScanPattern.FindStringSubmatchIndex(text[pos:])
-		if m == nil {
-			b.WriteString(text[pos:])
-			break
-		}
-	}
+	b.WriteString(text[lastWrite:])
 	return b.String()
 }
 
-func handleFormattedPhone(text string, b *strings.Builder, pos, start, end int) int {
-	if start > 0 {
-		prev, _ := utf8.DecodeLastRuneInString(text[:start])
-		if isPhoneLeftForbidden(prev) {
-			if text[start] == '(' {
-				b.WriteString(text[pos : start+1])
-				return start + 1
+// scanPhoneRun extends past the first digit (ending at pos) across groups of
+// 0..3 phone separators followed by a digit, returning the end byte offset and
+// the number of additional digits consumed.
+func scanPhoneRun(text string, pos int, dots bool) (end int, digits int) {
+	end = pos
+	for {
+		next := end
+		for range 3 {
+			if next >= len(text) {
+				break
 			}
-			// Skip the leading digit/dash run attached to the preceding
-			// alphanumeric/dash character, still masking any uninterrupted
-			// >=8-digit run inside it (matching .NET's [0-9]{8,} branch).
-			next := start
-			for next < len(text) {
-				r, size := utf8.DecodeRuneInString(text[next:])
-				if !isDigitOrDash(r) {
-					break
-				}
-				next += size
+			r, size := utf8.DecodeRuneInString(text[next:])
+			if !isPhoneSeparator(r, dots) {
+				break
 			}
-			if next == start {
-				_, size := utf8.DecodeRuneInString(text[start:])
-				next = start + size
-			}
-			b.WriteString(text[pos:start])
-			b.WriteString(longDigitsPattern.ReplaceAllString(text[start:next], Redacted))
-			return next
+			next += size
+		}
+		if next >= len(text) || !isASCIIDigitByte(text[next]) {
+			return end, digits
+		}
+		end = next + 1
+		digits++
+	}
+}
+
+func matchUUID(text string, i int) int {
+	const uuidLen = 36
+	if i+uuidLen > len(text) {
+		return 0
+	}
+	if text[i+8] != '-' || text[i+13] != '-' || text[i+18] != '-' || text[i+23] != '-' {
+		return 0
+	}
+	for k := 0; k < uuidLen; k++ {
+		if k == 8 || k == 13 || k == 18 || k == 23 {
+			continue
+		}
+		if !isHexByte(text[i+k]) {
+			return 0
 		}
 	}
-	// If we entered from an ISO-date prefix followed by a digit, extend end to
-	// cover the full formatted phone run starting at start.
-	if end < len(text) && isASCIIDigitByte(text[end]) {
-		if ext := phoneFormattedAnchored.FindStringIndex(text[start:]); ext != nil && start+ext[1] > end {
-			end = start + ext[1]
-		}
+	end := i + uuidLen
+	if end < len(text) && isASCIIAlnumByte(text[end]) {
+		return 0
 	}
-	b.WriteString(text[pos:start])
-	b.WriteString(Redacted)
 	return end
 }
 
-func startsWithSafeToken(s string) bool {
-	if safeUUIDAnchored.MatchString(s) {
-		return true
+func matchEntityHash(text string, i int) int {
+	// v[1-9][0-9]*:[0-9a-f]{64}
+	if i+67 > len(text) || text[i] != 'v' || text[i+1] < '1' || text[i+1] > '9' {
+		return 0
 	}
-	if loc := safeISODateAnchored.FindStringIndex(s); loc != nil {
-		return loc[1] == len(s) || !isASCIIDigitByte(s[loc[1]])
+	j := i + 2
+	for j < len(text) && isASCIIDigitByte(text[j]) {
+		j++
 	}
-	return false
+	if j >= len(text) || text[j] != ':' || j+1+64 > len(text) {
+		return 0
+	}
+	for k := j + 1; k < j+1+64; k++ {
+		c := text[k]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return 0
+		}
+	}
+	end := j + 1 + 64
+	if end < len(text) && isASCIIAlnumByte(text[end]) {
+		return 0
+	}
+	return end
+}
+
+func matchISODateTime(text string, i int) int {
+	if i+10 > len(text) {
+		return 0
+	}
+	if !isASCIIDigitByte(text[i]) || !isASCIIDigitByte(text[i+1]) ||
+		!isASCIIDigitByte(text[i+2]) || !isASCIIDigitByte(text[i+3]) ||
+		text[i+4] != '-' ||
+		!isASCIIDigitByte(text[i+5]) || !isASCIIDigitByte(text[i+6]) ||
+		text[i+7] != '-' ||
+		!isASCIIDigitByte(text[i+8]) || !isASCIIDigitByte(text[i+9]) {
+		return 0
+	}
+	dateEnd := i + 10
+	if dateEnd < len(text) && isASCIIDigitByte(text[dateEnd]) {
+		return 0
+	}
+	// Optional time component: [Tt ]HH:MM(:SS(.frac{1,9})?)?(Z|z|[+-]HH:?MM)?\b
+	if dateEnd+6 <= len(text) &&
+		(text[dateEnd] == 'T' || text[dateEnd] == 't' || text[dateEnd] == ' ') &&
+		isASCIIDigitByte(text[dateEnd+1]) && isASCIIDigitByte(text[dateEnd+2]) &&
+		text[dateEnd+3] == ':' &&
+		isASCIIDigitByte(text[dateEnd+4]) && isASCIIDigitByte(text[dateEnd+5]) {
+		tEnd := dateEnd + 6
+		if tEnd+3 <= len(text) && text[tEnd] == ':' && isASCIIDigitByte(text[tEnd+1]) && isASCIIDigitByte(text[tEnd+2]) {
+			tEnd += 3
+			if tEnd+2 <= len(text) && text[tEnd] == '.' && isASCIIDigitByte(text[tEnd+1]) {
+				fEnd := tEnd + 2
+				for fEnd < len(text) && fEnd-(tEnd+1) < 9 && isASCIIDigitByte(text[fEnd]) {
+					fEnd++
+				}
+				tEnd = fEnd
+			}
+		}
+		tzEnd := tEnd
+		if tEnd < len(text) && (text[tEnd] == 'Z' || text[tEnd] == 'z') {
+			tzEnd = tEnd + 1
+		} else if tEnd+5 <= len(text) && (text[tEnd] == '+' || text[tEnd] == '-') &&
+			isASCIIDigitByte(text[tEnd+1]) && isASCIIDigitByte(text[tEnd+2]) {
+			if tEnd+6 <= len(text) && text[tEnd+3] == ':' && isASCIIDigitByte(text[tEnd+4]) && isASCIIDigitByte(text[tEnd+5]) {
+				tzEnd = tEnd + 6
+			} else if isASCIIDigitByte(text[tEnd+3]) && isASCIIDigitByte(text[tEnd+4]) {
+				tzEnd = tEnd + 5
+			}
+		}
+		if tzEnd > tEnd && (tzEnd == len(text) || !isASCIIWordByte(text[tzEnd])) {
+			return tzEnd
+		}
+		if tEnd == len(text) || !isASCIIWordByte(text[tEnd]) {
+			return tEnd
+		}
+	}
+	return dateEnd
+}
+
+func hasForbiddenPhoneLeft(text string, i int) bool {
+	if i == 0 {
+		return false
+	}
+	c := text[i-1]
+	if c < utf8.RuneSelf {
+		return isASCIIAlnumByte(c) || c == '-'
+	}
+	r, _ := utf8.DecodeLastRuneInString(text[:i])
+	return r >= '\u2010' && r <= '\u2015'
 }
 
 func isASCIIDigitByte(b byte) bool {
 	return b >= '0' && b <= '9'
 }
 
-func isPhoneLeftForbidden(r rune) bool {
-	return (r >= '0' && r <= '9') ||
-		(r >= 'A' && r <= 'Z') ||
-		(r >= 'a' && r <= 'z') ||
-		r == '-' ||
-		(r >= '\u2010' && r <= '\u2015')
+func isASCIIAlnumByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
-func isDigitOrDash(r rune) bool {
-	return (r >= '0' && r <= '9') || r == '-' || (r >= '\u2010' && r <= '\u2015')
+func isASCIIWordByte(b byte) bool {
+	return isASCIIAlnumByte(b) || b == '_'
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isPhoneSeparator(r rune, dots bool) bool {
+	return r == ' ' || r == '\u00a0' || r == '-' || r == '(' || r == ')' ||
+		(r >= '\u2010' && r <= '\u2015') || (dots && r == '.')
 }

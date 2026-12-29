@@ -184,7 +184,9 @@ func TestOversizedResponseIsRefused(t *testing.T) {
 
 	t.Run("chunked whitespace-padded valid JSON", func(t *testing.T) {
 		prefix := `{"decision":"block"}`
-		trailing := strings.Repeat(" ", maxResponseBytes-len(prefix)) + "garbage"
+		// Whitespace-only padding past 1 MiB ensures JSON decoding would succeed
+		// unless the >maxResponseBytes sentinel rejects the oversized body.
+		trailing := strings.Repeat(" ", maxResponseBytes-len(prefix)+1)
 		f := newFixture(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusOK)

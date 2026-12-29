@@ -445,12 +445,33 @@ func TestRedact(t *testing.T) {
 		t.Errorf("overlapping secrets = %q, want %q", got, "bad "+argus.Redacted)
 	}
 
+	// Underscore-adjacent and URL-encoded arg_* tokens must be masked.
+	for _, tc := range []struct{ in, want string }{
+		{"prefix_arg_live_0123456789abcdef", "prefix_" + argus.Redacted},
+		{"Bearer%20arg_live_0123456789abcdef", "Bearer%20" + argus.Redacted},
+		{"token%3Darg_live_0123456789abcdef", "token%3D" + argus.Redacted},
+	} {
+		if got := d.redact(errors.New(tc.in)); got != tc.want {
+			t.Errorf("redact(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Mixed separators repeated to 24 KiB must stay linear-time.
+	start := time.Now()
+	for _, unit := range []string{"-1 ", "1 -", "(2026-12-11 "} {
+		_ = d.redact(errors.New("a" + strings.Repeat(unit, (24<<10)/len(unit))))
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("doctor hostile redaction took %s, want linear time", elapsed)
+	}
+
 	// Negative FP checks: diagnostic metadata must stay intact.
 	for _, preserved := range []string{
 		"dial tcp 127.0.0.1:41234 -> host:8080 after 1500ms",
 		"no route to 203.0.113.42:443 or 2001:db8::1",
 		"occurred_at 2026-12-20T12:00:00.000Z ruleset 2026-12-11.1",
-		"decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab",
+		"ruleset_2026-12-11.1 snapshot_2026-12-20T12:00:00Z",
+		"decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab decision_019b1234-5678-7abc-8def-012345678901",
 	} {
 		if got := d.redact(errors.New(preserved)); got != preserved {
 			t.Errorf("false positive redaction:\n in: %q\ngot: %q", preserved, got)

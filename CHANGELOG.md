@@ -7,6 +7,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- Ignored in-flight healthy responses (including half-open probes) that finish while a
+  route circuit breaker is actively open locally or in a shared `BreakerStore`, so an
+  in-flight `200` cannot reset the failure streak or log premature recovery before
+  `OpenUntil` expires.
+- Redacted per-call end-user IP tokens (canonical, percent-encoded, and raw forms) from
+  `Evaluate`, `NetIntel`, and `Lookup` error messages and logs; sorted configured secrets
+  longest-first; stripped ANSI escapes, non-whitespace control characters, and Unicode
+  format (`Cf`) characters with two-pass masking; masked `arg_*` tokens and formatted or
+  7-digit international phone numbers in linear time while preserving ISO timestamps,
+  ruleset versions, UUIDs, entity hashes, IPs, ports, and durations.
+- Redacted sensitive segments in `argus-doctor` display output (`Endpoint` / JSON
+  `base_url`) while continuing to probe the raw configured endpoint URL.
+- Refused HTTP responses exceeding 1 MiB using both `Content-Length` and a `+1` byte read
+  sentinel so whitespace-padded oversized JSON responses fail open with `invalid_response`
+  while preserving `429` `Retry-After` and `3xx` redirect diagnostics.
+
 ## [1.5.0] - 2026-12-29
 
 ### Changed

@@ -339,6 +339,13 @@ func (p permit) succeeded(ctx context.Context) {
 	if st, _ := b.local.Load(ctx, b.key); b.clock.Now().Before(st.OpenUntil) {
 		return
 	}
+	if !p.probe && !b.dirty.Load() {
+		return
+	}
+	if b.openedByPeer(ctx, p.wait) {
+		b.dirty.Store(true)
+		return
+	}
 	if p.probe || b.dirty.Swap(false) {
 		if !b.local.clearFailuresIfClosed(b.key) {
 			b.dirty.Store(true)
@@ -536,4 +543,26 @@ func (s *sharedBreakerStore) report(ctx context.Context, err error) {
 	}
 	s.log.log(ctx, level, "argus: breaker store failed, circuit breaker state is not shared for a while",
 		slog.String("error", s.log.redact(err.Error())), slog.Duration("retry_in", breakerStoreCooldown))
+}
+
+// openedByPeer reports whether another process has the breaker open, and mirrors
+// that open period into this process.
+func (b *breaker) openedByPeer(ctx context.Context, wait time.Duration) bool {
+	if b.shared == nil {
+		return false
+	}
+	var remote BreakerState
+	if b.shared.run(ctx, wait, func(ctx context.Context) (err error) {
+		remote, err = b.shared.store.Load(ctx, b.key)
+		return err
+	}) != nil {
+		return false
+	}
+	now := b.clock.Now()
+	until := b.clampRemoteOpenUntil(ctx, now, remote.OpenUntil)
+	if !now.Before(until) {
+		return false
+	}
+	b.local.open(b.key, BreakerState{Failures: b.threshold, OpenUntil: until}, until.Sub(now)+breakerFailureWindow)
+	return true
 }
