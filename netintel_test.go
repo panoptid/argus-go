@@ -3,7 +3,9 @@ package argus
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -160,5 +162,97 @@ func TestLookupErrorsAndBreaker(t *testing.T) {
 	f.server.respond(reply(200, `{"ip":"203.0.113.42"}`))
 	if _, err := f.Lookup(ctx, testIP); err != nil {
 		t.Errorf("Lookup while the breaker is open: %v", err)
+	}
+}
+
+func TestNetIntelAndLookupRedactIPFromProblemAndTransportErrors(t *testing.T) {
+	const leakedToken = "arg_live_secret123456"
+	for _, tc := range []struct {
+		name      string
+		rawIP     string
+		canonical string
+		echoes    []string
+	}{
+		{
+			name:      "IPv4",
+			rawIP:     " 203.0.113.42 ",
+			canonical: "203.0.113.42",
+			echoes:    []string{"203.0.113.42"},
+		},
+		{
+			name:      "IPv6 non-canonical and escaped",
+			rawIP:     " 2001:0DB8::0001 ",
+			canonical: "2001:db8::1",
+			echoes:    []string{"2001:db8::1", "2001:DB8::1", "2001:0DB8::0001", url.QueryEscape("2001:db8::1"), strings.ToLower(url.QueryEscape("2001:db8::1"))},
+		},
+		{
+			name:      "IPv4-mapped IPv6",
+			rawIP:     "::ffff:198.51.100.10",
+			canonical: "198.51.100.10",
+			echoes:    []string{"::ffff:198.51.100.10", "198.51.100.10", url.QueryEscape("::ffff:198.51.100.10")},
+		},
+	} {
+		t.Run(tc.name+"/problem title", func(t *testing.T) {
+			for _, echo := range tc.echoes {
+				body := fmt.Sprintf(`{"title":"denied /v1/netintel/%s using %s","status":422}`, echo, leakedToken)
+				f := newFixture(t, reply(422, body), nil)
+
+				_, err := f.NetIntel(context.Background(), tc.rawIP)
+				if err == nil {
+					t.Fatal("NetIntel expected error")
+				}
+				combined := err.Error() + f.logs.String()
+				for _, forbidden := range append([]string{echo, tc.canonical, strings.TrimSpace(tc.rawIP), leakedToken}, tc.echoes...) {
+					if strings.Contains(strings.ToLower(combined), strings.ToLower(forbidden)) {
+						t.Errorf("NetIntel leaked %q in %s", forbidden, combined)
+					}
+				}
+				if !strings.Contains(err.Error(), Redacted) {
+					t.Errorf("NetIntel error should contain %s: %s", Redacted, err.Error())
+				}
+
+				_, err = f.Lookup(context.Background(), tc.rawIP)
+				if err == nil {
+					t.Fatal("Lookup expected error")
+				}
+				combined = err.Error() + f.logs.String()
+				for _, forbidden := range append([]string{echo, tc.canonical, strings.TrimSpace(tc.rawIP), leakedToken}, tc.echoes...) {
+					if strings.Contains(strings.ToLower(combined), strings.ToLower(forbidden)) {
+						t.Errorf("Lookup leaked %q in %s", forbidden, combined)
+					}
+				}
+			}
+		})
+
+		t.Run(tc.name+"/RoundTripper error", func(t *testing.T) {
+			for _, echo := range tc.echoes {
+				rt := roundTripper(func(*http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("upstream proxy refused GET /v1/netintel/%s key=%s", echo, leakedToken)
+				})
+				f := newFixture(t, allow, nil, WithHTTPClient(&http.Client{Transport: rt}))
+
+				_, err := f.NetIntel(context.Background(), tc.rawIP)
+				if err == nil {
+					t.Fatal("NetIntel expected transport error")
+				}
+				combined := err.Error() + f.logs.String()
+				for _, forbidden := range []string{echo, tc.canonical, strings.TrimSpace(tc.rawIP), leakedToken} {
+					if strings.Contains(strings.ToLower(combined), strings.ToLower(forbidden)) {
+						t.Errorf("NetIntel transport error leaked %q in %s", forbidden, combined)
+					}
+				}
+
+				_, err = f.Lookup(context.Background(), tc.rawIP)
+				if err == nil {
+					t.Fatal("Lookup expected transport error")
+				}
+				combined = err.Error() + f.logs.String()
+				for _, forbidden := range []string{echo, tc.canonical, strings.TrimSpace(tc.rawIP), leakedToken} {
+					if strings.Contains(strings.ToLower(combined), strings.ToLower(forbidden)) {
+						t.Errorf("Lookup transport error leaked %q in %s", forbidden, combined)
+					}
+				}
+			}
+		})
 	}
 }

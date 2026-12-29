@@ -14,7 +14,7 @@ const rateLimitInterval = 10 * time.Second
 // caller.
 type logger struct {
 	slog   *slog.Logger
-	redact func(string) string
+	redact func(string, ...string) string
 }
 
 func (l *logger) log(ctx context.Context, level slog.Level, message string, attrs ...slog.Attr) {

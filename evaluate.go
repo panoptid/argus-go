@@ -290,16 +290,17 @@ func (c *Client) Evaluate(ctx context.Context, event EventType, in EvaluateInput
 	}
 	var out Decision
 	if err := c.guarded(ctx, call{
-		op:      op,
-		subject: string(event),
-		method:  http.MethodPost,
-		path:    "/v1/evaluate",
-		header:  header,
-		body:    c.evaluateRequest(ctx, event, ip, in),
-		timeout: c.cfg.EvalTimeout,
-		status:  http.StatusOK,
-		out:     &out,
-		valid:   func() bool { return out.Decision != "" },
+		op:              op,
+		subject:         string(event),
+		method:          http.MethodPost,
+		path:            "/v1/evaluate",
+		header:          header,
+		body:            c.evaluateRequest(ctx, event, ip, in),
+		timeout:         c.cfg.EvalTimeout,
+		status:          http.StatusOK,
+		out:             &out,
+		valid:           func() bool { return out.Decision != "" },
+		sensitiveTokens: sensitiveIPTokens(ip, in.IP),
 	}); err != nil {
 		return failOpen(err)
 	}

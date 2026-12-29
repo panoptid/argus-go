@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -160,10 +161,106 @@ func TestConnectionsAreReused(t *testing.T) {
 }
 
 func TestOversizedResponseIsRefused(t *testing.T) {
-	f := newFixture(t, reply(200, `{"decision":"block","padding":"`+strings.Repeat("x", maxResponseBytes)+`"}`), nil)
-	if d := f.evaluate(); d.FailOpenReason != ReasonInvalidResponse {
-		t.Errorf("decision = %+v", d)
+	t.Run("truncated JSON string", func(t *testing.T) {
+		f := newFixture(t, reply(200, `{"decision":"block","padding":"`+strings.Repeat("x", maxResponseBytes)+`"}`), nil)
+		if d := f.evaluate(); !d.FailOpen || !d.Allowed() || d.FailOpenReason != ReasonInvalidResponse {
+			t.Errorf("decision = %+v", d)
+		}
+	})
+
+	t.Run("known Content-Length whitespace-padded valid JSON", func(t *testing.T) {
+		prefix := `{"decision":"block"}`
+		padded := prefix + strings.Repeat(" ", maxResponseBytes-len(prefix)+1)
+		f := newFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Content-Length", strconv.Itoa(len(padded)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, padded)
+		}, nil)
+		if d := f.evaluate(); !d.FailOpen || !d.Allowed() || d.FailOpenReason != ReasonInvalidResponse {
+			t.Errorf("decision = %+v, want fail-open invalid_response", d)
+		}
+	})
+
+	t.Run("chunked whitespace-padded valid JSON", func(t *testing.T) {
+		prefix := `{"decision":"block"}`
+		// Whitespace-only padding past 1 MiB ensures JSON decoding would succeed
+		// unless the >maxResponseBytes sentinel rejects the oversized body.
+		trailing := strings.Repeat(" ", maxResponseBytes-len(prefix)+1)
+		f := newFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, prefix)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush() // forces Transfer-Encoding: chunked (ContentLength == -1)
+			}
+			_, _ = io.WriteString(w, trailing)
+		}, nil)
+		if d := f.evaluate(); !d.FailOpen || !d.Allowed() || d.FailOpenReason != ReasonInvalidResponse {
+			t.Errorf("decision = %+v, want fail-open invalid_response", d)
+		}
+	})
+
+	t.Run("exact 1 MiB whitespace-padded valid JSON is accepted", func(t *testing.T) {
+		prefix := `{"decision":"block"}`
+		exact := prefix + strings.Repeat(" ", maxResponseBytes-len(prefix))
+		f := newFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Content-Length", strconv.Itoa(len(exact)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, exact)
+		}, nil)
+		if d := f.evaluate(); d.FailOpen || !d.Blocked() {
+			t.Errorf("decision = %+v, want enforced block", d)
+		}
+	})
+
+	for _, chunked := range []bool{false, true} {
+		name := "oversized 429 known Content-Length preserves Retry-After"
+		if chunked {
+			name = "oversized 429 chunked preserves Retry-After"
+		}
+		t.Run(name, func(t *testing.T) {
+			body := `{"title":"Too Many Requests"}` + strings.Repeat(" ", maxResponseBytes)
+			f := newFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Retry-After", "20")
+				if !chunked {
+					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				if chunked {
+					_, _ = io.WriteString(w, body[:32])
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					_, _ = io.WriteString(w, body[32:])
+					return
+				}
+				_, _ = io.WriteString(w, body)
+			}, nil)
+			f.expect(t, ReasonRateLimited, true)
+			f.server.respond(allow)
+			f.clock.Advance(20*time.Second - time.Millisecond)
+			f.expect(t, ReasonBreakerOpen, false)
+			f.clock.Advance(time.Millisecond)
+			f.expect(t, "", true)
+		})
 	}
+
+	t.Run("oversized 3xx preserves redirect diagnostic", func(t *testing.T) {
+		body := strings.Repeat("x", maxResponseBytes+16)
+		f := newFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "/elsewhere")
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			_, _ = io.WriteString(w, body)
+		}, nil)
+		d := f.evaluate()
+		if !d.FailOpen || d.FailOpenReason != "http_307" || !strings.Contains(d.Err.Error(), "redirect refused") {
+			t.Errorf("decision = %+v, err = %v", d, d.Err)
+		}
+	})
 }
 
 // countingTransport counts how often the idle connections are retired.

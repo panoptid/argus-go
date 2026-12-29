@@ -125,20 +125,22 @@ func (d *doctor) run(ctx context.Context) *report {
 	checkHashing(r)
 	d.checkSecret(r)
 
+	var endpoint string
 	client, err := d.sdkClient()
 	if err != nil {
 		// A rejected URL may contain credentials: do not repeat it.
 		r.BaseURL = "(invalid)"
 		r.add("config", statusFail, "%v", err)
 	} else {
-		r.BaseURL = client.Config().BaseURL
+		endpoint = client.Config().BaseURL
+		r.BaseURL = d.redactText(endpoint, 0)
 		r.add("config", statusOK, "The endpoint URL is acceptable.")
 	}
 	switch {
 	case d.noNetwork:
 		r.add("network", statusInfo, "Network checks skipped (--no-network).")
 	case err == nil:
-		d.checkNetwork(ctx, r, client)
+		d.checkNetwork(ctx, r, endpoint, client)
 	}
 
 	r.OK = !slices.ContainsFunc(r.Checks, func(c check) bool { return c.Status == statusFail })
@@ -197,12 +199,12 @@ func (d *doctor) checkSecret(r *report) {
 	}
 }
 
-func (d *doctor) checkNetwork(ctx context.Context, r *report, client *argus.Client) {
-	cold, lastErr := d.measure(ctx, r.BaseURL, true)
+func (d *doctor) checkNetwork(ctx context.Context, r *report, endpoint string, client *argus.Client) {
+	cold, lastErr := d.measure(ctx, endpoint, true)
 	var warm []sample
 	if len(cold) > 0 {
 		var err error
-		if warm, err = d.measure(ctx, r.BaseURL, false); err != nil {
+		if warm, err = d.measure(ctx, endpoint, false); err != nil {
 			lastErr = err
 		}
 	}
@@ -266,27 +268,405 @@ func (d *doctor) checkAPIKey(ctx context.Context, r *report, client *argus.Clien
 	}
 }
 
+const maxDoctorScanBytes = 8 << 10
+
 var (
-	bearerPattern     = regexp.MustCompile(`(?i)bearer\s+\S+`)
-	longDigitsPattern = regexp.MustCompile(`\+?[0-9]{8,}`)
+	ansiEscapePattern = regexp.MustCompile(
+		`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])` +
+			`|\x9b[0-?]*[ -/]*[@-~]` +
+			`|\x9d[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)`,
+	)
+	bearerPattern   = regexp.MustCompile(`(?i)bearer\s+\S+`)
+	argTokenPattern = regexp.MustCompile(`arg_[A-Za-z0-9_-]{8,}`)
 )
 
 // redact makes the text of an error fit for a report that may be shared: the
-// credentials, bearer tokens and long digit runs are masked and the text is made
-// printable.
+// credentials, bearer tokens, arg_* keys and phone-like digit runs are masked
+// and the text is made printable.
 func (d *doctor) redact(err error) string {
 	if err == nil {
 		return "no error"
 	}
-	text := err.Error()
-	for _, secret := range []string{strings.TrimSpace(d.apiKey), d.apiKey, d.hmacSecret} {
-		if secret != "" {
-			text = strings.ReplaceAll(text, secret, argus.Redacted)
+	return d.redactText(err.Error(), 300)
+}
+
+func (d *doctor) redactText(text string, limit int) string {
+	if text == "" {
+		return ""
+	}
+	secrets := make([]string, 0, 3)
+	for _, s := range []string{strings.TrimSpace(d.apiKey), d.apiKey, d.hmacSecret} {
+		if s != "" && !slices.Contains(secrets, s) {
+			secrets = append(secrets, s)
 		}
 	}
-	text = bearerPattern.ReplaceAllString(text, "Bearer "+argus.Redacted)
-	text = longDigitsPattern.ReplaceAllString(text, argus.Redacted)
-	return printable(text, 300)
+	slices.SortFunc(secrets, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	var replacer *strings.Replacer
+	if len(secrets) > 0 {
+		pairs := make([]string, 0, 2*len(secrets))
+		for _, s := range secrets {
+			pairs = append(pairs, s, argus.Redacted)
+		}
+		replacer = strings.NewReplacer(pairs...)
+	}
+	exactMask := func(s string) string {
+		if replacer != nil {
+			s = replacer.Replace(s)
+		}
+		return s
+	}
+	patternMask := func(s string) string {
+		s = bearerPattern.ReplaceAllString(s, "Bearer "+argus.Redacted)
+		s = argTokenPattern.ReplaceAllString(s, argus.Redacted)
+		return redactPhoneLike(s)
+	}
+	if limit > 0 && len(text) > maxDoctorScanBytes {
+		sanitized, truncated := sanitizeDoctorTextLimit(exactMask(text), maxDoctorScanBytes)
+		text = patternMask(exactMask(sanitized))
+		if len(text) > limit {
+			return strings.ToValidUTF8(text[:limit], "") + "..."
+		}
+		if truncated {
+			return text + "..."
+		}
+		return text
+	}
+	text = patternMask(exactMask(text))
+	if sanitized, _ := sanitizeDoctorTextLimit(text, 0); sanitized != text {
+		text = patternMask(exactMask(sanitized))
+	}
+	if limit > 0 && len(text) > limit {
+		text = strings.ToValidUTF8(text[:limit], "") + "..."
+	}
+	return text
+}
+
+func sanitizeDoctorTextLimit(text string, maxOut int) (string, bool) {
+	if strings.ContainsAny(text, "\x1b\u009b\u009d") {
+		text = ansiEscapePattern.ReplaceAllString(text, "")
+	}
+	var b strings.Builder
+	dirty := false
+	capHint := len(text)
+	if maxOut > 0 && capHint > maxOut {
+		capHint = maxOut
+	}
+	initBuilder := func(i int) {
+		if !dirty {
+			b.Grow(capHint)
+			b.WriteString(text[:i])
+			dirty = true
+		}
+	}
+	for i := 0; i < len(text); {
+		if maxOut > 0 {
+			written := i
+			if dirty {
+				written = b.Len()
+			}
+			if written >= maxOut {
+				if !dirty {
+					return text[:i], true
+				}
+				return b.String(), true
+			}
+		}
+		c := text[i]
+		if c < utf8.RuneSelf {
+			switch {
+			case c >= 0x20 && c != 0x7f:
+				if dirty {
+					b.WriteByte(c)
+				}
+			case c == '\r' || c == '\n' || c == '\t' || c == '\v' || c == '\f':
+				initBuilder(i)
+				b.WriteByte(' ')
+			default:
+				initBuilder(i)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			initBuilder(i)
+			i++
+			continue
+		}
+		switch {
+		case r == '\u0085':
+			initBuilder(i)
+			b.WriteByte(' ')
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			initBuilder(i)
+		default:
+			if dirty {
+				b.WriteString(text[i : i+size])
+			}
+		}
+		i += size
+	}
+	if !dirty {
+		return text, false
+	}
+	return b.String(), false
+}
+
+func redactPhoneLike(text string) string {
+	var b strings.Builder
+	lastWrite := 0
+	changed := false
+	emitRedacted := func(start, end int) {
+		if !changed {
+			b.Grow(len(text))
+			changed = true
+		}
+		b.WriteString(text[lastWrite:start])
+		b.WriteString(argus.Redacted)
+		lastWrite = end
+	}
+
+	for i := 0; i < len(text); {
+		c := text[i]
+		if i == 0 || !isASCIIAlnumByte(text[i-1]) {
+			if c == 'v' {
+				if end := matchEntityHash(text, i); end > 0 {
+					i = end
+					continue
+				}
+			}
+			if isHexByte(c) {
+				if end := matchUUID(text, i); end > 0 {
+					i = end
+					continue
+				}
+			}
+			if isASCIIDigitByte(c) {
+				if end := matchISODateTime(text, i); end > 0 {
+					i = end
+					continue
+				}
+			}
+		}
+		if c == '+' {
+			if i+1 < len(text) && isASCIIDigitByte(text[i+1]) {
+				if end, digits := scanPhoneRun(text, i+2, true); 1+digits >= 7 {
+					emitRedacted(i, end)
+					i = end
+					continue
+				}
+			}
+			i++
+			continue
+		}
+		if c == '(' {
+			if i+1 < len(text) && isASCIIDigitByte(text[i+1]) {
+				if matchUUID(text, i+1) > 0 || matchISODateTime(text, i+1) > 0 {
+					i++
+					continue
+				}
+				if !hasForbiddenPhoneLeft(text, i) {
+					if end, digits := scanPhoneRun(text, i+2, false); 1+digits >= 8 {
+						emitRedacted(i, end)
+						i = end
+						continue
+					}
+				}
+			}
+			i++
+			continue
+		}
+		if isASCIIDigitByte(c) {
+			if hasForbiddenPhoneLeft(text, i) {
+				j := i + 1
+				for j < len(text) && isASCIIDigitByte(text[j]) {
+					j++
+				}
+				if j-i >= 8 {
+					emitRedacted(i, j)
+				}
+				i = j
+				continue
+			}
+			if end, digits := scanPhoneRun(text, i+1, false); 1+digits >= 8 {
+				emitRedacted(i, end)
+				i = end
+				continue
+			}
+			j := i + 1
+			for j < len(text) && isASCIIDigitByte(text[j]) {
+				j++
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	if !changed {
+		return text
+	}
+	b.WriteString(text[lastWrite:])
+	return b.String()
+}
+
+func scanPhoneRun(text string, pos int, dots bool) (end int, digits int) {
+	end = pos
+	for {
+		next := end
+		for range 3 {
+			if next >= len(text) {
+				break
+			}
+			r, size := utf8.DecodeRuneInString(text[next:])
+			if !isPhoneSeparator(r, dots) {
+				break
+			}
+			next += size
+		}
+		if next >= len(text) || !isASCIIDigitByte(text[next]) {
+			return end, digits
+		}
+		end = next + 1
+		digits++
+	}
+}
+
+func matchUUID(text string, i int) int {
+	const uuidLen = 36
+	if i+uuidLen > len(text) {
+		return 0
+	}
+	if text[i+8] != '-' || text[i+13] != '-' || text[i+18] != '-' || text[i+23] != '-' {
+		return 0
+	}
+	for k := 0; k < uuidLen; k++ {
+		if k == 8 || k == 13 || k == 18 || k == 23 {
+			continue
+		}
+		if !isHexByte(text[i+k]) {
+			return 0
+		}
+	}
+	end := i + uuidLen
+	if end < len(text) && isASCIIAlnumByte(text[end]) {
+		return 0
+	}
+	return end
+}
+
+func matchEntityHash(text string, i int) int {
+	if i+67 > len(text) || text[i] != 'v' || text[i+1] < '1' || text[i+1] > '9' {
+		return 0
+	}
+	j := i + 2
+	for j < len(text) && isASCIIDigitByte(text[j]) {
+		j++
+	}
+	if j >= len(text) || text[j] != ':' || j+1+64 > len(text) {
+		return 0
+	}
+	for k := j + 1; k < j+1+64; k++ {
+		c := text[k]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return 0
+		}
+	}
+	end := j + 1 + 64
+	if end < len(text) && isASCIIAlnumByte(text[end]) {
+		return 0
+	}
+	return end
+}
+
+func matchISODateTime(text string, i int) int {
+	if i+10 > len(text) {
+		return 0
+	}
+	if !isASCIIDigitByte(text[i]) || !isASCIIDigitByte(text[i+1]) ||
+		!isASCIIDigitByte(text[i+2]) || !isASCIIDigitByte(text[i+3]) ||
+		text[i+4] != '-' ||
+		!isASCIIDigitByte(text[i+5]) || !isASCIIDigitByte(text[i+6]) ||
+		text[i+7] != '-' ||
+		!isASCIIDigitByte(text[i+8]) || !isASCIIDigitByte(text[i+9]) {
+		return 0
+	}
+	dateEnd := i + 10
+	if dateEnd < len(text) && isASCIIDigitByte(text[dateEnd]) {
+		return 0
+	}
+	if dateEnd+6 <= len(text) &&
+		(text[dateEnd] == 'T' || text[dateEnd] == 't' || text[dateEnd] == ' ') &&
+		isASCIIDigitByte(text[dateEnd+1]) && isASCIIDigitByte(text[dateEnd+2]) &&
+		text[dateEnd+3] == ':' &&
+		isASCIIDigitByte(text[dateEnd+4]) && isASCIIDigitByte(text[dateEnd+5]) {
+		tEnd := dateEnd + 6
+		if tEnd+3 <= len(text) && text[tEnd] == ':' && isASCIIDigitByte(text[tEnd+1]) && isASCIIDigitByte(text[tEnd+2]) {
+			tEnd += 3
+			if tEnd+2 <= len(text) && text[tEnd] == '.' && isASCIIDigitByte(text[tEnd+1]) {
+				fEnd := tEnd + 2
+				for fEnd < len(text) && fEnd-(tEnd+1) < 9 && isASCIIDigitByte(text[fEnd]) {
+					fEnd++
+				}
+				tEnd = fEnd
+			}
+		}
+		tzEnd := tEnd
+		if tEnd < len(text) && (text[tEnd] == 'Z' || text[tEnd] == 'z') {
+			tzEnd = tEnd + 1
+		} else if tEnd+5 <= len(text) && (text[tEnd] == '+' || text[tEnd] == '-') &&
+			isASCIIDigitByte(text[tEnd+1]) && isASCIIDigitByte(text[tEnd+2]) {
+			if tEnd+6 <= len(text) && text[tEnd+3] == ':' && isASCIIDigitByte(text[tEnd+4]) && isASCIIDigitByte(text[tEnd+5]) {
+				tzEnd = tEnd + 6
+			} else if isASCIIDigitByte(text[tEnd+3]) && isASCIIDigitByte(text[tEnd+4]) {
+				tzEnd = tEnd + 5
+			}
+		}
+		if tzEnd > tEnd && (tzEnd == len(text) || !isASCIIWordByte(text[tzEnd])) {
+			return tzEnd
+		}
+		if tEnd == len(text) || !isASCIIWordByte(text[tEnd]) {
+			return tEnd
+		}
+	}
+	return dateEnd
+}
+
+func hasForbiddenPhoneLeft(text string, i int) bool {
+	if i == 0 {
+		return false
+	}
+	c := text[i-1]
+	if c < utf8.RuneSelf {
+		return isASCIIAlnumByte(c) || c == '-'
+	}
+	r, _ := utf8.DecodeLastRuneInString(text[:i])
+	return r >= '\u2010' && r <= '\u2015'
+}
+
+func isASCIIDigitByte(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isASCIIAlnumByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func isASCIIWordByte(b byte) bool {
+	return isASCIIAlnumByte(b) || b == '_'
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isPhoneSeparator(r rune, dots bool) bool {
+	return r == ' ' || r == '\u00a0' || r == '-' || r == '(' || r == ')' ||
+		(r >= '\u2010' && r <= '\u2015') || (dots && r == '.')
 }
 
 // printable removes control and formatting characters, which could rewrite the
