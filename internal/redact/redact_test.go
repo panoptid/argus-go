@@ -281,3 +281,43 @@ func TestANSIEscapeVariantsAndControlSequences(t *testing.T) {
 		})
 	}
 }
+
+// Whatever strips an invisible character from the middle of a secret, token, or
+// phone number must not leave the part after it readable, for any input size.
+func TestSplitValuesAreMaskedWhole(t *testing.T) {
+	const key = "arg_test_0123456789abcdefghijkl"
+	mask := New(key, "hmac-12345678-value-000")
+	for _, brk := range []string{"\x07", "\x1b[31m", "\u202a", "\x1b]0;t\x07"} {
+		for _, tc := range []struct{ in, want string }{
+			{key[:20] + brk + key[20:], Redacted},
+			{"token arg_live_0123456789" + brk + "abcdefSUFFIX", "token " + Redacted},
+			{"hmac-12345678" + brk + "-value-000", Redacted},
+			{"call +1202555" + brk + "0100 now", "call " + Redacted + " now"},
+			{"call 08120000" + brk + "0123 now", "call " + Redacted + " now"},
+			{"tel" + brk + "202-555-0100", "tel" + Redacted},
+			{"a1" + brk + "202-555-0100", "a1" + Redacted},
+			{"x-" + brk + "(202) 555-0100", "x-" + Redacted},
+			{"Bearer abc" + brk + "defSUFFIX", "Bearer " + Redacted},
+		} {
+			if got := mask(tc.in, 256); got != tc.want {
+				t.Errorf("mask(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if got := mask(strings.Repeat(brk, 9000)+tc.in, 256); got != tc.want {
+				t.Errorf("mask(>8 KiB before %q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if got := mask(tc.in+" "+strings.Repeat("a", 9000), 256); !strings.HasPrefix(got, tc.want+" aaa") {
+				t.Errorf("mask(%q before >8 KiB) = %q, want prefix %q", tc.in, got, tc.want)
+			}
+		}
+	}
+}
+
+// Masking digits inside a secret cut at MaxScanBytes lengthens it; the tail to
+// discard must be measured before that, or its first bytes survive.
+func TestStraddlingSecretWithDigitRunsIsDiscarded(t *testing.T) {
+	secret := strings.Repeat("Q12345678Z", 7)
+	got := New(secret)(strings.Repeat("1\x07", MaxScanBytes-69)+secret[:5]+"\x07"+secret[5:], 256)
+	if strings.ContainsAny(got, "QZ") {
+		t.Errorf("start of a straddling secret leaked: %q", got)
+	}
+}

@@ -631,6 +631,25 @@ func TestNetworkCheckWarnsWhenNoProbeReturns2xxOr401(t *testing.T) {
 		}
 	})
 
+	t.Run("partial answers without 2xx/401 include both status and last error", func(t *testing.T) {
+		var n atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if n.Add(1) == 2 {
+				panic(http.ErrAbortHandler)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+		_, jsonOut, _ := doctorOutput(t, environment("ARGUS_API_KEY", testKey),
+			"--base-url", server.URL, "--samples", "3", "--json")
+		netCheck := findNetworkCheck(t, jsonOut)
+		if netCheck.Status != statusWarn ||
+			!strings.Contains(netCheck.Message, "none returned 2xx/401 (last HTTP 503)") ||
+			!strings.Contains(netCheck.Message, "last error:") {
+			t.Errorf("network check = %+v, want status=warn with last HTTP 503 and last error", netCheck)
+		}
+	})
+
 	t.Run("2xx or 401 probes emit network ok", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string

@@ -29,12 +29,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   format (`Cf`) characters with two-pass masking; masked `arg_*` tokens and formatted or
   7-digit international phone numbers in linear time while preserving ISO timestamps,
   ruleset versions, UUIDs, entity hashes, IPs, ports, and durations.
-- Hardened redaction on payloads exceeding 8 KiB by masking before stripping invisible
-  control/format characters and dropping a safe tail window (`max(64, longestSecret)`) on
-  truncation so invisible characters before phone numbers or secrets, IPs, or phones
-  straddling the 8 KiB scan boundary cannot leak; validated ISO date month (`01`–`12`)
-  and day (`01`–`31`) ranges so date-shaped phone numbers are redacted while real ISO
-  dates remain preserved.
+- Hardened redaction across all payload sizes with single-pass span masking over
+  sanitized text while preserving stripped-character phone boundaries, eliminating tail
+  leaks on secrets, tokens, or phones split by ANSI escapes or control/format characters
+  and discarding a pre-masking safe tail window (`max(64, longestSecret)`) when >8 KiB
+  payloads are truncated; validated ISO date month (`01`–`12`) and day (`01`–`31`) ranges
+  so date-shaped phone numbers are redacted while real ISO dates remain preserved.
 - Redacted sensitive segments in `argus-doctor` display output (`Endpoint` / JSON
   `base_url`) while continuing to probe the raw configured endpoint URL.
 - Recorded HTTP status codes on `argus-doctor` network probes and emitted `network: warn`

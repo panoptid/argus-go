@@ -81,175 +81,231 @@ func New(secrets ...string) func(text string, maxBytes int, extraCI ...string) s
 			return ""
 		}
 		ci := normalizeExtraCI(extraCI)
+		limit := 0
 		if maxBytes > 0 && len(text) > MaxScanBytes {
-			text = exactMask(text, ci)
-			// Sanitize at most MaxScanBytes printable bytes while collapsing
-			// each run of stripped invisible control/ANSI/Cf characters into a
-			// single NUL sentinel (which can never appear as a printable byte).
-			// That keeps pattern/phone scanning bounded to <= 2*MaxScanBytes
-			// even on 1 MiB hostile inputs while still preserving boundaries
-			// before phone numbers (e.g. "tel\x07202-555-0100" and
-			// "call\u202a202-555-0100") during Pass 1 before stripping NULs for
-			// Pass 2.
-			sanitized, hasBreaks, truncated := sanitizeLogTextLimit(text, MaxScanBytes, true)
-			if hasBreaks {
-				text = patternMask(sanitized)
-				text = strings.ReplaceAll(text, "\x00", "")
-				text = patternMask(exactMask(text, ci))
-			} else {
-				text = patternMask(exactMask(sanitized, ci))
-			}
-			if truncated {
-				// Discard a safe tail window so a secret, IP, or phone split
-				// across byte MaxScanBytes cannot survive when earlier masking
-				// shrinks the sanitized prefix near or below maxBytes.
-				tail := max(minTailDropBytes, longestSecret)
-				if len(ci) > 0 && len(ci[0]) > tail {
-					tail = len(ci[0])
-				}
-				keep := len(text) - tail
-				if keep < 0 {
-					keep = 0
-				}
-				text = strings.ToValidUTF8(text[:keep], "")
-			}
-			if len(text) > maxBytes {
-				return strings.ToValidUTF8(text[:maxBytes], "") + "..."
-			}
-			if truncated {
-				return text + "..."
-			}
-			return text
+			limit = MaxScanBytes
 		}
-		text = patternMask(exactMask(text, ci))
+		// Verbatim secrets first: they may contain characters stripped below.
+		text = exactMask(text, ci)
 		// Strip terminal escapes, control characters, and Unicode format
-		// characters so a secret, IP, or number split by a tab, line feed, ANSI
-		// escape, or Bidi override is still caught.
-		if sanitized, _, _ := sanitizeLogTextLimit(text, 0, false); sanitized != text {
+		// characters so a secret, IP, or number split by one is still caught.
+		// Offsets where something was stripped are kept: they start a phone
+		// number even after a letter ("tel\x07202-555-0100").
+		sanitized, hasBreaks, truncated := sanitizeLogTextLimit(text, limit, true)
+		if !hasBreaks && !truncated {
 			text = patternMask(exactMask(sanitized, ci))
+		} else {
+			joined, breaks := splitBreaks(sanitized)
+			spans := tokenSpans(joined, sorted, ci)
+			spans = addPhoneSpans(joined, breaks, spans)
+			keep := len(joined)
+			if truncated {
+				// A secret, IP, or phone cut at MaxScanBytes cannot be
+				// recognized: discard the tail it could occupy. Measured before
+				// masking, which may lengthen the text.
+				tail := max(minTailDropBytes, longestSecret)
+				if len(ci) > 0 {
+					tail = max(tail, len(ci[0]))
+				}
+				keep = max(keep-tail, 0)
+			}
+			text = strings.ToValidUTF8(renderSpans(joined, spans, keep), "")
 		}
 		if maxBytes > 0 && len(text) > maxBytes {
-			text = strings.ToValidUTF8(text[:maxBytes], "") + "..."
+			return strings.ToValidUTF8(text[:maxBytes], "") + "..."
+		}
+		if truncated {
+			return text + "..."
 		}
 		return text
 	}
+}
+
+// span is a region of the text to mask; prefix is written before Redacted.
+type span struct {
+	start, end int
+	prefix     string
+}
+
+// splitBreaks removes the '\x00' sentinels of sanitizeLogTextLimit and returns
+// the offsets, in ascending order, at which they stood in the joined text.
+func splitBreaks(s string) (joined string, breaks []int) {
+	var b strings.Builder
+	b.Grow(len(s))
+	for {
+		i := strings.IndexByte(s, 0)
+		if i < 0 {
+			b.WriteString(s)
+			return b.String(), breaks
+		}
+		b.WriteString(s[:i])
+		breaks = append(breaks, b.Len())
+		s = s[i+1:]
+	}
+}
+
+// tokenSpans returns the merged spans of secrets, case-insensitive tokens (which
+// must be lower-cased), bearer tokens, and arg_* keys, in ascending order.
+func tokenSpans(text string, secrets, ci []string) []span {
+	var spans []span
+	literal := func(haystack string, needles []string) {
+		for _, needle := range needles {
+			for pos := 0; ; {
+				i := strings.Index(haystack[pos:], needle)
+				if i < 0 {
+					break
+				}
+				pos += i + len(needle)
+				spans = append(spans, span{start: pos - len(needle), end: pos})
+			}
+		}
+	}
+	literal(text, secrets)
+	if len(ci) > 0 {
+		literal(asciiLower(text), ci)
+	}
+	for pos := 0; pos < len(text); {
+		start, end := nextBearerToken(text, pos)
+		if start < 0 {
+			break
+		}
+		spans = append(spans, span{start: start, end: end, prefix: "Bearer "})
+		pos = end
+	}
+	for pos := 0; pos < len(text); {
+		start, end := nextArgToken(text, pos)
+		if start < 0 {
+			break
+		}
+		spans = append(spans, span{start: start, end: end})
+		pos = end
+	}
+	slices.SortFunc(spans, func(a, b span) int {
+		if c := cmp.Compare(a.start, b.start); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.end, a.end)
+	})
+	merged := spans[:0]
+	for _, s := range spans {
+		if n := len(merged); n > 0 && s.start < merged[n-1].end {
+			merged[n-1].end = max(merged[n-1].end, s.end)
+			continue
+		}
+		merged = append(merged, s)
+	}
+	return merged
+}
+
+// addPhoneSpans merges the phone-like runs found between spans into them.
+func addPhoneSpans(text string, breaks []int, spans []span) []span {
+	out := make([]span, 0, len(spans))
+	pos, next := 0, 0
+	gap := func(end int) {
+		for next < len(breaks) && breaks[next] < pos {
+			next++
+		}
+		scanPhones(text[pos:end], breaks[next:], pos, func(start, stop int) {
+			out = append(out, span{start: pos + start, end: pos + stop})
+		})
+	}
+	for _, s := range spans {
+		gap(s.start)
+		out = append(out, s)
+		pos = s.end
+	}
+	gap(len(text))
+	return out
+}
+
+// renderSpans writes text[:keep] with every span masked. A span that crosses
+// keep is masked whole.
+func renderSpans(text string, spans []span, keep int) string {
+	var b strings.Builder
+	pos := 0
+	for _, s := range spans {
+		if s.start >= keep {
+			break
+		}
+		b.WriteString(text[pos:s.start])
+		b.WriteString(s.prefix)
+		b.WriteString(Redacted)
+		pos = s.end
+	}
+	if pos < keep {
+		b.WriteString(text[pos:keep])
+	}
+	return b.String()
 }
 
 // maskBearerTokens replaces every ASCII case-insensitive "bearer\s+\S+" match
 // with "Bearer ***REDACTED***" in a single linear-time pass.
 func maskBearerTokens(text string) string {
-	if len(text) < 8 {
-		return text
-	}
-	nextb := strings.IndexByte(text, 'b')
-	nextB := strings.IndexByte(text, 'B')
-	if nextb < 0 && nextB < 0 {
-		return text
-	}
-	var b strings.Builder
-	lastWrite := 0
-	changed := false
-	for i := 0; i+7 < len(text); {
-		if nextb >= 0 && nextb < i {
-			if rel := strings.IndexByte(text[i:], 'b'); rel >= 0 {
-				nextb = i + rel
-			} else {
-				nextb = -1
-			}
-		}
-		if nextB >= 0 && nextB < i {
-			if rel := strings.IndexByte(text[i:], 'B'); rel >= 0 {
-				nextB = i + rel
-			} else {
-				nextB = -1
-			}
-		}
-		switch {
-		case nextb < 0 && nextB < 0:
-			i = len(text)
-			continue
-		case nextb < 0:
-			i = nextB
-		case nextB < 0:
-			i = nextb
-		default:
-			i = min(nextb, nextB)
-		}
-		if i+7 >= len(text) {
-			break
-		}
-		if (text[i+1]|0x20) == 'e' &&
-			(text[i+2]|0x20) == 'a' &&
-			(text[i+3]|0x20) == 'r' &&
-			(text[i+4]|0x20) == 'e' &&
-			(text[i+5]|0x20) == 'r' &&
-			isASCIISpaceByte(text[i+6]) {
-			j := i + 7
-			for j < len(text) && isASCIISpaceByte(text[j]) {
-				j++
-			}
-			if j < len(text) {
-				for j < len(text) && !isASCIISpaceByte(text[j]) {
-					j++
-				}
-				if !changed {
-					b.Grow(len(text))
-					changed = true
-				}
-				b.WriteString(text[lastWrite:i])
-				b.WriteString("Bearer ")
-				b.WriteString(Redacted)
-				lastWrite = j
-				i = j
-				continue
-			}
-		}
-		i++
-	}
-	if !changed {
-		return text
-	}
-	b.WriteString(text[lastWrite:])
-	return b.String()
+	return replaceTokens(text, "Bearer "+Redacted, nextBearerToken)
 }
 
 // maskArgTokens replaces every "arg_[A-Za-z0-9_-]{8,}" match with Redacted in
 // linear time.
 func maskArgTokens(text string) string {
-	idx := strings.Index(text, "arg_")
-	if idx < 0 {
+	return replaceTokens(text, Redacted, nextArgToken)
+}
+
+func replaceTokens(text, replacement string, next func(text string, pos int) (start, end int)) string {
+	start, end := next(text, 0)
+	if start < 0 {
 		return text
 	}
 	var b strings.Builder
-	lastWrite := 0
-	changed := false
+	b.Grow(len(text))
 	pos := 0
-	for {
-		rel := strings.Index(text[pos:], "arg_")
-		if rel < 0 {
-			break
+	for start >= 0 {
+		b.WriteString(text[pos:start])
+		b.WriteString(replacement)
+		pos = end
+		start, end = next(text, pos)
+	}
+	b.WriteString(text[pos:])
+	return b.String()
+}
+
+// nextBearerToken returns the first "bearer\s+\S+" match at or after pos, or -1.
+func nextBearerToken(text string, pos int) (start, end int) {
+	for i := pos; i+7 < len(text); i++ {
+		if text[i]|0x20 != 'b' || !strings.EqualFold(text[i:i+6], "bearer") || !isASCIISpaceByte(text[i+6]) {
+			continue
 		}
-		start := pos + rel
-		end := start + 4
+		j := i + 7
+		for j < len(text) && isASCIISpaceByte(text[j]) {
+			j++
+		}
+		if j == len(text) {
+			return -1, -1 // nothing but spaces follows
+		}
+		for j < len(text) && !isASCIISpaceByte(text[j]) {
+			j++
+		}
+		return i, j
+	}
+	return -1, -1
+}
+
+// nextArgToken returns the first "arg_[A-Za-z0-9_-]{8,}" match at or after pos, or -1.
+func nextArgToken(text string, pos int) (start, end int) {
+	for {
+		i := strings.Index(text[pos:], "arg_")
+		if i < 0 {
+			return -1, -1
+		}
+		start = pos + i
+		end = start + 4
 		for end < len(text) && isArgTokenByte(text[end]) {
 			end++
 		}
 		if end-(start+4) >= 8 {
-			if !changed {
-				b.Grow(len(text))
-				changed = true
-			}
-			b.WriteString(text[lastWrite:start])
-			b.WriteString(Redacted)
-			lastWrite = end
+			return start, end
 		}
 		pos = end
 	}
-	if !changed {
-		return text
-	}
-	b.WriteString(text[lastWrite:])
-	return b.String()
 }
 
 // sanitizeLogTextLimit strips ANSI/VT escape sequences (7-bit/8-bit CSI, OSC,
@@ -542,17 +598,31 @@ func PhoneLike(text string) string {
 	if len(text) < 7 || !strings.ContainsAny(text, "0123456789") {
 		return text
 	}
-	var b strings.Builder
-	lastWrite := 0
-	changed := false
-	emitRedacted := func(start, end int) {
-		if !changed {
-			b.Grow(len(text))
-			changed = true
+	var spans []span
+	scanPhones(text, nil, 0, func(start, end int) { spans = append(spans, span{start: start, end: end}) })
+	if len(spans) == 0 {
+		return text
+	}
+	return renderSpans(text, spans, len(text))
+}
+
+// scanPhones calls emit for every phone-like run of text, in ascending order.
+// breaks holds ascending offsets (plus base) where invisible characters were
+// stripped: a number may start there whatever precedes it, and a run continues
+// across them.
+func scanPhones(text string, breaks []int, base int, emit func(start, end int)) {
+	atBreak := func(i int) bool {
+		for len(breaks) > 0 && breaks[0]-base < i {
+			breaks = breaks[1:]
 		}
-		b.WriteString(text[lastWrite:start])
-		b.WriteString(Redacted)
-		lastWrite = end
+		return len(breaks) > 0 && breaks[0]-base == i
+	}
+	// nextStart returns the first break inside (i, end), or end.
+	nextStart := func(i, end int) int {
+		if atBreak(i + 1); len(breaks) > 0 && breaks[0]-base < end {
+			return breaks[0] - base
+		}
+		return end
 	}
 
 	for i := 0; i < len(text); {
@@ -560,7 +630,7 @@ func PhoneLike(text string) string {
 
 		// Keep-first structured tokens when starting on a non-alphanumeric boundary
 		// (including '_' so ruleset_2026-12-11.1 and decision_<uuid> stay intact).
-		if i == 0 || !isASCIIAlnumByte(text[i-1]) {
+		if i == 0 || !isASCIIAlnumByte(text[i-1]) || atBreak(i) {
 			if c == 'v' {
 				if end := matchEntityHash(text, i); end > 0 {
 					i = end
@@ -585,7 +655,7 @@ func PhoneLike(text string) string {
 		if c == '+' {
 			if i+1 < len(text) && isASCIIDigitByte(text[i+1]) {
 				if end, digits := scanPhoneRun(text, i+2, true); 1+digits >= 7 {
-					emitRedacted(i, end)
+					emit(i, end)
 					i = end
 					continue
 				}
@@ -602,9 +672,9 @@ func PhoneLike(text string) string {
 					i++
 					continue
 				}
-				if !hasForbiddenPhoneLeft(text, i) {
+				if !hasForbiddenPhoneLeft(text, i) || atBreak(i) {
 					if end, digits := scanPhoneRun(text, i+2, false); 1+digits >= 8 {
-						emitRedacted(i, end)
+						emit(i, end)
 						i = end
 						continue
 					}
@@ -616,19 +686,21 @@ func PhoneLike(text string) string {
 
 		// Branch 2 ([0-9]{8,}) and Branch 3 (formatted >=8 digits).
 		if isASCIIDigitByte(c) {
-			if hasForbiddenPhoneLeft(text, i) {
+			if hasForbiddenPhoneLeft(text, i) && !atBreak(i) {
 				j := i + 1
 				for j < len(text) && isASCIIDigitByte(text[j]) {
 					j++
 				}
 				if j-i >= 8 {
-					emitRedacted(i, j)
+					emit(i, j)
+					i = j
+				} else {
+					i = nextStart(i, j)
 				}
-				i = j
 				continue
 			}
 			if end, digits := scanPhoneRun(text, i+1, false); 1+digits >= 8 {
-				emitRedacted(i, end)
+				emit(i, end)
 				i = end
 				continue
 			}
@@ -638,18 +710,12 @@ func PhoneLike(text string) string {
 			for j < len(text) && isASCIIDigitByte(text[j]) {
 				j++
 			}
-			i = j
+			i = nextStart(i, j)
 			continue
 		}
 
 		i++
 	}
-
-	if !changed {
-		return text
-	}
-	b.WriteString(text[lastWrite:])
-	return b.String()
 }
 
 // scanPhoneRun extends past the first digit (ending at pos) across groups of

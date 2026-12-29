@@ -216,6 +216,10 @@ func (d *doctor) checkNetwork(ctx context.Context, r *report, endpoint string, c
 	hasExpected := slices.ContainsFunc(cold, func(s sample) bool { return isExpectedProbeStatus(s.statusCode) }) ||
 		slices.ContainsFunc(warm, func(s sample) bool { return isExpectedProbeStatus(s.statusCode) })
 	switch {
+	case answered < sent && !hasExpected:
+		lastStatus := warm[len(warm)-1].statusCode
+		r.add("network", statusWarn, "%d of %d requests were answered, but none returned 2xx/401 (last HTTP %d); last error: %s",
+			answered, sent, lastStatus, d.redact(lastErr))
 	case answered < sent:
 		r.add("network", statusWarn, "%d of %d requests were answered; last error: %s", answered, sent, d.redact(lastErr))
 	case !hasExpected:
