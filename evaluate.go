@@ -132,11 +132,18 @@ type EvaluateInput struct {
 	JA4         string
 	Attestation *Attestation
 
-	// EventID is your correlation id, sent as is: do not put personal data in it.
-	// Generated when empty.
+	// EventID is your correlation id, sent as is after trimming when it is valid
+	// UTF-8 of at most 128 bytes with no control characters. Longer or unsafe
+	// values are deterministically replaced by their lowercase hex SHA-256
+	// (unsalted, for wire safety only — not PII protection: do not put personal
+	// data in it). Generated when empty or blank.
 	EventID string
-	// IdempotencyKey makes a retry within 60 seconds return the same decision. It
-	// is sent as is: do not put personal data in it.
+	// IdempotencyKey makes a retry within 60 seconds return the same decision.
+	// It is sent as Config.IdempotencyKeyPrefix + trimmed key when that value is
+	// printable ASCII (0x20..0x7E) of at most 128 bytes; otherwise it is
+	// deterministically replaced by Config.IdempotencyKeyPrefix + lowercase hex
+	// SHA-256 of the prefixed trimmed key (unsalted, for header safety only —
+	// not PII protection: do not put personal data in it).
 	IdempotencyKey string
 	// OccurredAt defaults to now. Argus rejects events more than five minutes away
 	// from its own clock.
@@ -491,8 +498,10 @@ func validAttestation(a *Attestation) *evaluateAttestation {
 
 const maxTokenBytes = 128
 
-// eventID returns raw when Argus accepts it, its SHA-256 when it does not, and a
-// random id when it is blank.
+// eventID returns trimmed raw when it is valid UTF-8 of at most maxTokenBytes
+// bytes without control characters, its lowercase hex SHA-256 otherwise, and a
+// random id when raw is blank. The SHA-256 replacement is unsalted and exists
+// solely for deterministic wire safety, not PII masking.
 func eventID(raw string) string {
 	id := strings.TrimSpace(raw)
 	if id == "" {
@@ -508,8 +517,12 @@ func eventID(raw string) string {
 	return id
 }
 
-// idempotencyKey prefixes raw and replaces anything that is not a safe header value
-// of at most 128 bytes by its SHA-256, so that equal input still gives equal keys.
+// idempotencyKey prepends Config.IdempotencyKeyPrefix to trimmed raw and, when
+// the prefixed value exceeds maxTokenBytes bytes or contains any rune outside
+// printable ASCII (0x20..0x7E), replaces it with prefix + lowercase hex SHA-256
+// of the prefixed trimmed value (at most 64 + 64 = 128 bytes) so equal inputs
+// still produce equal keys. The SHA-256 replacement is unsalted and exists
+// solely for header safety, not PII masking.
 func (c *Client) idempotencyKey(raw string) string {
 	key := strings.TrimSpace(raw)
 	if key == "" {

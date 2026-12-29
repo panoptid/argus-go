@@ -155,11 +155,14 @@ const outcomeRetryDelay = 250 * time.Millisecond
 // report that is lost all the same is counted by [Client.DroppedOutcomes] and
 // logged at warning level, at most once every ten seconds.
 //
-// It never blocks. It returns false when nothing was queued: the client is disabled
-// or shut down, or Config.MaxAsyncOutcomes reports are in flight already. Call
-// [Client.Shutdown] before the process exits, or reports in flight are lost.
+// It never blocks. It returns false without consuming a queue slot or counting a
+// dropped outcome when the client is disabled or in.DecisionID is blank (the
+// normal result of a fail-open decision). It also returns false, and counts the
+// report as dropped, when the client is shut down or Config.MaxAsyncOutcomes
+// reports are in flight already. Call [Client.Shutdown] before the process exits,
+// or reports in flight are lost.
 func (c *Client) RecordOutcomeAsync(ctx context.Context, in OutcomeInput) (queued bool) {
-	if c.disabled() {
+	if c.disabled() || strings.TrimSpace(in.DecisionID) == "" {
 		return false
 	}
 	if ctx == nil {

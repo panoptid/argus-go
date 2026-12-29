@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -47,7 +48,7 @@ func TestRepositoryHygiene(t *testing.T) {
 			"ARGUS_API_KEY", "ARGUS_BASE_URL", "ARGUS_DIAL_CODES_JSON", "ARGUS_HMAC_SECRET",
 		}
 		allowedPackages = []string{
-			"argus", "argus_test", "main", "transport",
+			"argus", "argus_test", "main", "redact", "transport",
 		}
 	)
 
@@ -172,5 +173,45 @@ func TestNoDependencies(t *testing.T) {
 	}
 	if _, err := os.Stat("go.sum"); err == nil {
 		t.Error("go.sum must not exist")
+	}
+}
+
+// TestSecurityPolicyListsActiveMajor verifies that SECURITY.md lists the active
+// major version of this SDK as supported and that go.mod matches it.
+func TestSecurityPolicyListsActiveMajor(t *testing.T) {
+	majorStr, _, ok := strings.Cut(Version, ".")
+	if !ok {
+		t.Fatalf("Version %q is not semver", Version)
+	}
+	major, err := strconv.Atoi(majorStr)
+	if err != nil || major < 0 {
+		t.Fatalf("invalid major version in %q: %v", Version, err)
+	}
+
+	modBytes, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moduleMatch := regexp.MustCompile(`(?m)^module\s+(\S+)\s*$`).FindSubmatch(modBytes)
+	if len(moduleMatch) != 2 {
+		t.Fatalf("missing module directive in go.mod:\n%s", modBytes)
+	}
+	modulePath := string(moduleMatch[1])
+	if major >= 2 {
+		wantSuffix := "/v" + majorStr
+		if !strings.HasSuffix(modulePath, wantSuffix) {
+			t.Errorf("go.mod module %q must end with %q for Version %s", modulePath, wantSuffix, Version)
+		}
+	} else if regexp.MustCompile(`/v[0-9]+$`).MatchString(modulePath) {
+		t.Errorf("go.mod module %q must not carry a major suffix for Version %s", modulePath, Version)
+	}
+
+	policyBytes, err := os.ReadFile("SECURITY.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowPattern := regexp.MustCompile(`(?mi)^\|\s*` + regexp.QuoteMeta(majorStr) + `\.x\s*\|\s*yes\s*\|$`)
+	if !rowPattern.Match(policyBytes) {
+		t.Errorf("SECURITY.md Supported versions table must list %s.x as supported (yes)", majorStr)
 	}
 }
